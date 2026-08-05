@@ -174,6 +174,12 @@ struct AIChatView: View {
     var remoteDeviceId: String? = nil
     /// Model group to bind when creating a new session (from long-press FAB).
     var initialGroupId: String? = nil
+    /// Coke Home is one continuous conversation, so its host hides the legacy
+    /// session-creation action while ordinary OpenMinis session views keep it.
+    var allowsNewChat: Bool = true
+    /// Controls presentation only: false keeps ordinary conversation text while
+    /// hiding assistant runtime details. Existing OpenMinis callers default true.
+    var showsOperationalBlocks: Bool = true
     @EnvironmentObject var shareCoordinator: ShareCoordinator
     @StateObject private var cached: CachedViewModel
 
@@ -194,11 +200,13 @@ struct AIChatView: View {
         )
     }
 
-    init(sessionId: String? = nil, draftId: String? = nil, remoteDeviceId: String? = nil, initialGroupId: String? = nil) {
+    init(sessionId: String? = nil, draftId: String? = nil, remoteDeviceId: String? = nil, initialGroupId: String? = nil, allowsNewChat: Bool = true, showsOperationalBlocks: Bool = true) {
         self.sessionId = sessionId
         self.draftId = draftId
         self.remoteDeviceId = remoteDeviceId
         self.initialGroupId = initialGroupId
+        self.allowsNewChat = allowsNewChat
+        self.showsOperationalBlocks = showsOperationalBlocks
         // [T-ios-aichatview-eager-cachedvm] Build the CachedViewModel INSIDE the
         // StateObject autoclosure so SwiftUI only constructs it the first time
         // this view's StateObject is created — NOT on every struct re-init.
@@ -411,6 +419,10 @@ struct AIChatView: View {
                     // Error banner
                     if let error = vm.errorMessage {
                         errorBanner(error)
+                    } else if vm.persistenceRecoveryRequired {
+                        errorBanner(String(
+                            localized: "The live response was not saved. Reload the last saved chat before continuing."
+                        ))
                     }
                     // Transient notice (e.g. request-level image budget
                     // elision). Auto-dismisses after ~4s.
@@ -599,6 +611,7 @@ struct AIChatView: View {
             }
         }
         .environment(\.chatSessionId, vm.sessionId)
+        .environment(\.chatShowsOperationalBlocks, showsOperationalBlocks)
         .modifier(NavBarStyleModifier(topSafeAreaInset: $topSafeAreaInset))
         .navigationBarTitleDisplayMode(.inline)
         // [T-ios-navbar-toolbar-host] The ENTIRE toolbar now lives inside an
@@ -716,25 +729,44 @@ struct AIChatView: View {
             Text(String(localized: "Conversation context is nearly full. Compact the history to free up space before sending. Enabling auto-compact will do this automatically from now on."))
         }
         .alert(String(localized: "Context Full"), isPresented: Binding(get: { vm.showContextExhaustedPrompt }, set: { vm.showContextExhaustedPrompt = $0 })) {
-            Button(String(localized: "New Session")) {
-                vm.showContextExhaustedPrompt = false
-                vm.cancelCompactBeforeSend()
-                NotificationCenter.default.post(name: .newChatRequested, object: nil)
+            if allowsNewChat {
+                Button(String(localized: "New Session")) {
+                    vm.showContextExhaustedPrompt = false
+                    vm.cancelCompactBeforeSend()
+                    NotificationCenter.default.post(name: .newChatRequested, object: nil)
+                }
+            } else {
+                // Coke Home is one continuous conversation. Reclaim context
+                // inside that Home instead of exposing a second-session escape.
+                Button(String(localized: "Compact Messages")) {
+                    vm.showContextExhaustedPrompt = false
+                    vm.cancelCompactBeforeSend()
+                    vm.compactAll()
+                }
             }
-            Button(String(localized: "Clear Chat"), role: .destructive) {
-                vm.showContextExhaustedPrompt = false
-                vm.cancelCompactBeforeSend()
-                vm.clearChat()
+            if allowsNewChat {
+                Button(String(localized: "Clear Chat"), role: .destructive) {
+                    vm.showContextExhaustedPrompt = false
+                    vm.cancelCompactBeforeSend()
+                    vm.clearChat()
+                }
             }
             Button(String(localized: "Cancel"), role: .cancel) {
                 vm.cancelCompactBeforeSend()
             }
         } message: {
-            Text(String(localized: "The conversation context has reached its limit. Start a new session or clear the chat to continue."))
+            if allowsNewChat {
+                Text(String(localized: "The conversation context has reached its limit. Start a new session or clear the chat to continue."))
+            } else {
+                Text(String(localized: "The conversation context has reached its limit. Compact the conversation to continue."))
+            }
         }
         // [T-new-chat-menu-entry] Streaming guard for the "…" menu's New Chat:
         // confirm → stop the running task, then create; cancel → stay put.
-        .alert(String(localized: "Task Running"), isPresented: $showNewChatStopConfirm) {
+        .alert(String(localized: "Task Running"), isPresented: Binding(
+            get: { allowsNewChat && showNewChatStopConfirm },
+            set: { showNewChatStopConfirm = $0 }
+        )) {
             Button(String(localized: "Stop & New Chat"), role: .destructive) {
                 vm.cancel()
                 NotificationCenter.default.post(name: .newChatRequested, object: nil)
@@ -743,7 +775,10 @@ struct AIChatView: View {
         } message: {
             Text(String(localized: "A task is running in this chat. Starting a new chat will stop it."))
         }
-        .alert(String(localized: "Clear Chat"), isPresented: $showClearChatConfirm) {
+        .alert(String(localized: "Clear Chat"), isPresented: Binding(
+            get: { allowsNewChat && showClearChatConfirm },
+            set: { showClearChatConfirm = $0 }
+        )) {
             Button(String(localized: "Clear"), role: .destructive) { vm.clearChat() }
             Button(String(localized: "Cancel"), role: .cancel) {}
         } message: {
@@ -754,7 +789,11 @@ struct AIChatView: View {
         // entry points share one alert instance.
         .onChange(of: vm.clearChatConfirmRequested) { requested in
             if requested {
-                showClearChatConfirm = true
+                if allowsNewChat {
+                    showClearChatConfirm = true
+                } else {
+                    vm.errorMessage = "Coke Home cannot be cleared. Compact messages to reclaim context."
+                }
                 vm.clearChatConfirmRequested = false
             }
         }
@@ -764,7 +803,7 @@ struct AIChatView: View {
         )) {
             Button(String(localized: "Compact"), role: .destructive) {
                 if let id = compactConfirmMessageId {
-                    Task { await vm.compactBefore(id) }
+                    vm.compactTask = Task { await vm.compactBefore(id) }
                 }
             }
             Button(String(localized: "Cancel"), role: .cancel) {}
@@ -799,7 +838,9 @@ struct AIChatView: View {
         .onReceive(NotificationCenter.default.publisher(for: MarkdownImageTapRouter.tappedNotification)) { note in
             handleMarkdownImageTap(note)
         }
-        .modifier(DismissImmersiveCoversListener(onDismiss: dismissAllOwnedImmersiveCovers))
+        .modifier(DismissImmersiveCoversListener { includeSheets in
+            dismissAllOwnedImmersiveCovers(includeSheets: includeSheets)
+        })
         .onReceive(vm.requestComposerFocusSignal) {
             // VM fires this after filling the composer programmatically
             // (e.g. /skill tap) so the keyboard pops up immediately and
@@ -807,7 +848,10 @@ struct AIChatView: View {
             inputFocused = true
         }
         .modifier(ChatInputAppendListener(vm: vm, inputFocused: $inputFocused))
-        .modifier(RerunFromToolBlockListener(vm: vm))
+        .modifier(RerunFromToolBlockListener(
+            vm: vm,
+            allowsHistoryRewrite: allowsConversationMutationActions
+        ))
         .fullScreenCover(item: $previewVideoFile) { fileURL in
             MinisVideoFullscreenPlayer(fileURL: fileURL)
         }
@@ -934,7 +978,10 @@ struct AIChatView: View {
         .sheet(isPresented: $showSessionMemory) {
             SessionMemoryView(vm: cached.vm)
         }
-        .sheet(isPresented: $showMoveToSheet) {
+        .sheet(isPresented: Binding(
+            get: { allowsNewChat && showMoveToSheet },
+            set: { showMoveToSheet = $0 }
+        )) {
             MoveToSessionSheet(currentSessionId: vm.sessionId) { targetId in
                 // Stash current input into ViewModelCache
                 ViewModelCache.pendingTransfer = .init(
@@ -1115,10 +1162,15 @@ struct AIChatView: View {
             if let sessionId { AIChatViewModel.activeSessionId = sessionId }
             vm.ensureKernelBooted()
             if let sessionId {
-                if cached.isNew || (vm.messages.isEmpty && !vm.isLoadingSession) {
+                if cached.isNew
+                    || (vm.messages.isEmpty
+                        && !vm.isLoadingSession
+                        && !vm.hasCompletedInitialLoad) {
                     // Load session if: (a) VM is freshly created, or (b) cache hit but messages
-                    // are empty — this can happen on iOS 16 where NavigationStack may recreate
-                    // @StateObject unexpectedly, causing isNew=false but an empty VM.
+                    // are empty and no initial load has completed — this can happen on iOS 16
+                    // where NavigationStack may recreate @StateObject unexpectedly, causing
+                    // isNew=false but an empty VM. Coke resolves/loads Home before mounting,
+                    // so its legitimately empty loaded VM must not be loaded a second time.
                     minisLogger.info("🔄SESSION AIChatView.onAppear loading session \(sessionId) isNew=\(cached.isNew) msgs=\(vm.messages.count)")
                     // [T-ios-session-coldload-listsessions-block] .userInitiated
                     // so the actual session-open work wins the serialized
@@ -1319,7 +1371,9 @@ struct AIChatView: View {
             }
         }
         .onChange(of: deepLink.showTerminal) { show in
-            if show {
+            // Coke's root owns its one Home terminal so deep-link presentation
+            // remains coordinated with root-level sheets and quick actions.
+            if show && allowsNewChat {
                 terminalInitCommand = deepLink.terminalInitCommand
                 showTerminal = true
                 deepLink.showTerminal = false
@@ -1381,12 +1435,24 @@ struct AIChatView: View {
         )
     }
 
+    private var quickActionHasGlobalBlocker: Bool {
+        OffloadPermissionManager.shared.pendingRequest != nil
+            || ConfigConfirmationGate.shared.pending != nil
+            || SessionLockStore.shared.appIsLocked
+    }
+
     /// Tell the workflow this view is alive + showing the right
     /// session, so it can promote `waitingForChatMount → chatReady`.
     /// Idempotent: workflow ignores the call unless its target id
     /// matches and the state is `waitingForChatMount`.
     private func tryMarkWorkflowChatReady(reason: String) {
-        guard let sid = quickActionMatchId, isChatViewVisible else { return }
+        if quickActionHasGlobalBlocker {
+            QuickActionWorkflow.shared.pauseForBlockingOverlay()
+            return
+        }
+        guard let sid = quickActionMatchId,
+              isChatViewVisible,
+              !QuickActionWorkflow.shared.isPausedForBlockingOverlay else { return }
         if case .waitingForChatMount(_, let target) = QuickActionWorkflow.shared.state, target == sid {
             minisLogger.info("[QuickAction] tryMarkWorkflowChatReady reason=\(reason) sid=\(sid)")
             QuickActionWorkflow.shared.markChatReady(sessionId: sid)
@@ -1398,12 +1464,17 @@ struct AIChatView: View {
     /// the camera sheet / starts speech recognition.
     private func applyQuickAction(_ action: ChatLaunchAction) {
         minisLogger.info("[QuickAction] applyQuickAction action=\(String(describing: action)) showCamera=\(showCamera) hasOverlay=\(hasOverlayPresented) chatVisible=\(isChatViewVisible)")
+        if quickActionHasGlobalBlocker {
+            QuickActionWorkflow.shared.pauseForBlockingOverlay()
+            return
+        }
         // Guard against late deliveries to a view that already
         // disappeared — workflow re-publishes chatReady on retry and
         // the modifier's onReceive can fire after our onDisappear set
         // isChatViewVisible=false. In that case let the workflow's
         // retry timer re-publish so the next live view picks it up.
-        guard isChatViewVisible else {
+        guard isChatViewVisible,
+              !QuickActionWorkflow.shared.isPausedForBlockingOverlay else {
             minisLogger.info("[QuickAction] applyQuickAction skipped — view not visible")
             return
         }
@@ -1578,6 +1649,7 @@ struct AIChatView: View {
         // the intrinsic icon size so the system wraps it in the same round
         // glass as a plain toolbar icon (fixes the earlier capsule).
         ChatTrailingMenuButton(
+            allowsNewChat: allowsConversationMutationActions,
             messagesEmpty: vm.messages.isEmpty,
             hasSession: vm.sessionId != nil,
             isForcePulling: isForcePulling,
@@ -1592,7 +1664,9 @@ struct AIChatView: View {
             // [T-chat-menu-compact-entry] Same effect as the /compact slash
             // command (AIChatViewModel+SlashCommands case "compact").
             onCompact: { vm.compactAll() },
-            onClearChat: { showClearChatConfirm = true },
+            onClearChat: {
+                if allowsConversationMutationActions { showClearChatConfirm = true }
+            },
             onForceSync: { runForceSync() },
             onForcePull: { showForcePullConfirm = true },
             onOpenTerminal: { showTerminal = true },
@@ -1658,6 +1732,7 @@ struct AIChatView: View {
     /// message, so leaving an empty/draft session this way leaves no residue,
     /// and a double-tap just re-mints the draft instead of creating two rows.
     private func requestNewChatFromMenu() {
+        guard allowsConversationMutationActions else { return }
         if vm.isProcessing {
             showNewChatStopConfirm = true
         } else {
@@ -1766,6 +1841,7 @@ struct AIChatView: View {
     private var chatToolbarKey: ChatToolbarKey {
         ChatToolbarKey(
             navTitle: navTitleKey,
+            allowsNewChat: allowsConversationMutationActions,
             messagesEmpty: vm.messages.isEmpty,
             hasSession: vm.sessionId != nil,
             isForcePulling: isForcePulling,
@@ -2248,10 +2324,30 @@ struct AIChatView: View {
                 .foregroundStyle(.red)
                 .lineLimit(2)
             Spacer()
-            Button { vm.errorMessage = nil } label: {
-                Image(systemName: "xmark")
-                    .font(.caption)
-                    .foregroundStyle(ChatColors.secondaryText)
+            if vm.persistenceRecoveryRequired {
+                Button {
+                    Task { await vm.recoverFromPersistenceFailure() }
+                } label: {
+                    if vm.isRecoveringPersistenceFailure {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text(String(localized: "Reload Saved Chat"))
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(vm.isRecoveringPersistenceFailure
+                    || vm.isProcessing
+                    || vm.isCompacting
+                    || vm.cancellationSettlingTask != nil)
+            } else {
+                Button { vm.errorMessage = nil } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption)
+                        .foregroundStyle(ChatColors.secondaryText)
+                }
             }
         }
         .contentShape(Rectangle())
@@ -2326,32 +2422,49 @@ struct AIChatView: View {
             CollectionViewMessageListV3(
                 vm: vm,
                 inputFocused: inputFocused,
-                onRetryMessage: { vm.retryFromMessage($0); vm.forceScrollToBottom.send() },
-                onRetryLast: { vm.retry(); vm.forceScrollToBottom.send() },
-                onEdit: { [self] msgId in
-                    vm.editMessage(msgId)
-                    inputFocused = true
-                },
-                onWithdraw: { vm.withdrawQueuedMessage($0) },
-                onResume: { vm.resume(); vm.forceScrollToBottom.send() },
+                onRetryMessage: allowsConversationMutationActions
+                    ? { vm.retryFromMessage($0); vm.forceScrollToBottom.send() }
+                    : nil,
+                onRetryLast: allowsConversationMutationActions
+                    ? { vm.retry(); vm.forceScrollToBottom.send() }
+                    : nil,
+                onEdit: allowsConversationMutationActions
+                    ? { [self] msgId in
+                        vm.editMessage(msgId)
+                        inputFocused = true
+                    }
+                    : nil,
+                onWithdraw: allowsConversationMutationActions
+                    ? { vm.withdrawQueuedMessage($0) }
+                    : nil,
+                onResume: allowsConversationMutationActions
+                    ? { vm.resume(); vm.forceScrollToBottom.send() }
+                    : nil,
                 onStop: { vm.stopCurrentCommand() },
-                onCompact: { msgId in compactConfirmMessageId = msgId },
-                onRevertCompact: { Task { await vm.revertCompact() } },
-                onForceSync: { [self] in
-                    guard let sid = vm.sessionId else { return }
-                    Task {
-                        let count = await ChatStore.shared.forceSyncSession(sid)
-                        if #available(iOS 17.0, *), count > 0 {
-                            SyncCore.shared.scheduleSend(delay: 1)
+                onCompact: allowsConversationMutationActions
+                    ? { msgId in compactConfirmMessageId = msgId }
+                    : nil,
+                onRevertCompact: allowsConversationMutationActions
+                    ? { Task { await vm.revertCompact() } }
+                    : nil,
+                onForceSync: allowsNewChat
+                    ? { [self] in
+                        guard let sid = vm.sessionId else { return }
+                        Task {
+                            let count = await ChatStore.shared.forceSyncSession(sid)
+                            if #available(iOS 17.0, *), count > 0 {
+                                SyncCore.shared.scheduleSend(delay: 1)
+                            }
                         }
                     }
-                },
+                    : nil,
                 onScreenshotImage: { image in
                     screenshotPreview = ChatScreenshotPreview(image: image)
                 },
                 maxContentWidth: maxContentWidth ?? 0,
-                floatingBarHeight: floatingBarHeight,
-                inputBarHeight: inputBarHeight
+                floatingBarHeight: showsOperationalBlocks ? floatingBarHeight : 0,
+                inputBarHeight: inputBarHeight,
+                showsOperationalBlocks: showsOperationalBlocks
             )
             // Empty/loading overlay for tap-to-dismiss-keyboard.
             // Placed BEFORE the directory timeline in the ZStack so the
@@ -2374,6 +2487,7 @@ struct AIChatView: View {
             if vm.sessionId == nil
                 && vm.messages.isEmpty
                 && !vm.isLoadingSession
+                && allowsNewChat
                 && (totalSessionCount ?? Int.max) == 0 {
                 EmptyChatDirectoryTimeline(onBrowse: { showFileBrowser = true })
                     .padding(.horizontal, 24)
@@ -2480,7 +2594,7 @@ struct AIChatView: View {
         let allToolBlocks = vm.messages
             .filter { $0.role == .assistant && !$0.isCompactedHistory }
             .flatMap { $0.blocks.filter { $0.toolStatus != nil } }
-        if !allToolBlocks.isEmpty {
+        if showsOperationalBlocks && !allToolBlocks.isEmpty {
             FloatingToolBar(toolBlocks: allToolBlocks, toolSnapshots: vm.toolSnapshots, browserPool: vm.browserTabPool, onBrowserTakeover: {
                 vm.browserTakeoverActive = true
             }, onTakeoverDone: {
@@ -2598,13 +2712,58 @@ struct AIChatView: View {
     /// is about to take over the screen — iOS only allows one
     /// fullScreenCover per host at a time, so without this the
     /// new content would silently fail to present.
-    private func dismissAllOwnedImmersiveCovers() {
+    private func dismissAllOwnedImmersiveCovers(includeSheets: Bool) {
         if previewImageFile != nil { previewImageFile = nil }
         if imageGallery != nil { imageGallery = nil }
         if previewVideoFile != nil { previewVideoFile = nil }
         if fullBrowserURL != nil { fullBrowserURL = nil }
         if showTerminal { showTerminal = false }
         if showCamera { showCamera = false }
+
+        // Voice/camera Home-screen Quick Actions also need sheet-style
+        // presentations out of the way before the workflow delivers into
+        // Home. Shares and WebApp deep links keep their historical full-cover
+        // behavior by omitting the includeSheets flag.
+        guard includeSheets else { return }
+        titlePillEditSession = nil
+        showDownloadsPanel = false
+        locateDownloadTarget = nil
+        previewAudioFile = nil
+        previewTextFile = nil
+        previewMarkdownFile = nil
+        previewHTMLFile = nil
+        previewDocumentFile = nil
+        shareFile = nil
+        safariURL = nil
+        showFileBrowser = false
+        showBrowserSheet = false
+        showModelPicker = false
+        showThinkingLevelSheet = false
+        showTokenUsage = false
+        screenshotPreview = nil
+        showSessionSkills = false
+        showSessionMCPs = false
+        showSessionMemory = false
+        showMoveToSheet = false
+        showPhotoPicker = false
+        showDocumentPicker = false
+        showAttachmentMenu = false
+
+        if let pendingProviderImport {
+            try? FileManager.default.removeItem(at: pendingProviderImport.fileURL)
+            self.pendingProviderImport = nil
+        }
+        providerImportResult = nil
+        showForcePullConfirm = false
+        showEnhancedCacheAlert = false
+        showNewChatStopConfirm = false
+        showClearChatConfirm = false
+        compactConfirmMessageId = nil
+        missingMinisFileName = nil
+        if vm.showCompactBeforeSendPrompt || vm.showContextExhaustedPrompt {
+            vm.cancelCompactBeforeSend()
+            vm.showContextExhaustedPrompt = false
+        }
     }
 
     private func handleMarkdownImageTap(_ note: Notification) {
@@ -3252,7 +3411,7 @@ struct AIChatView: View {
                 // attachments (e.g. an unrecognized item, or all items diverted
                 // to Provider-import). Gate on real movable content so the pill
                 // doesn't linger over an empty composer. [T-ios-moveto-empty-content]
-                if hasInjectedShareContent && hasMovableShareContent {
+                if allowsNewChat && hasInjectedShareContent && hasMovableShareContent {
                     Button { showMoveToSheet = true } label: {
                         Label("Move to…", systemImage: "arrow.right.circle")
                             .font(.system(size: 11, weight: .medium))
@@ -3452,7 +3611,7 @@ struct AIChatView: View {
                                 // queues the prompt instead of sending it,
                                 // so the capsule advertises that — matches
                                 // the send-button's send/enqueue toggle.
-                                isEnqueue: vm.isProcessing && !canSend)
+                                isEnqueue: canEnqueue)
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 20, coordinateSpace: .local)
@@ -4071,11 +4230,28 @@ struct AIChatView: View {
         // still loading. Only count `.ready` attachments as sendable content, so
         // a composer holding ONLY failed/loading chips (and no text) can't send.
         let hasReadyAttachment = vm.attachments.contains { $0.loadState == .ready }
-        return ready && !vm.hasLoadingAttachments && (hasText || hasReadyAttachment)
+        return ready
+            && !vm.isProcessing
+            && !vm.isCompacting
+            && vm.compactTask == nil
+            && !vm.conversationMutationBarrierActive
+            && vm.promptQueue.isEmpty
+            && !vm.hasLoadingAttachments
+            && (hasText || hasReadyAttachment)
     }
 
     private var canEnqueue: Bool {
-        vm.isProcessing && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Coke Home currently rejects queued turns: a queued prompt has no
+        // one-to-one projection/outbox contract, so accepting “待办/记一下” here
+        // would silently behave differently from the ordinary send path.
+        allowsNewChat
+            && vm.isProcessing
+            && !vm.conversationMutationBarrierActive
+            && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var allowsConversationMutationActions: Bool {
+        allowsNewChat && !vm.conversationMutationBarrierActive
     }
 
     /// Whether the composer actually holds something worth moving to another
@@ -4151,7 +4327,7 @@ struct AIChatView: View {
 
     /// Whether the floating tool preview is visible.
     private var hasFloatingPreview: Bool {
-        hasAnyToolBlocks
+        showsOperationalBlocks && hasAnyToolBlocks
     }
 
     /// Max content width — unconstrained in compact (portrait iPhone),
@@ -4463,6 +4639,7 @@ private struct NavTitleKey: Equatable {
 /// ToolbarContent builder — never re-runs.
 private struct ChatToolbarKey: Equatable {
     let navTitle: NavTitleKey
+    let allowsNewChat: Bool
     let messagesEmpty: Bool
     let hasSession: Bool
     let isForcePulling: Bool
@@ -4515,6 +4692,7 @@ private struct ChatToolbarHost<Title: View, Trailing: View>: View, Equatable {
                 if l.fallbackPulse != r.fallbackPulse { diffs.append("fallbackPulse") }
                 if l.titleLocked != r.titleLocked { diffs.append("titleLocked") }
             }
+            if lhs.key.allowsNewChat != rhs.key.allowsNewChat { diffs.append("allowsNewChat") }
             if lhs.key.messagesEmpty != rhs.key.messagesEmpty { diffs.append("messagesEmpty") }
             if lhs.key.hasSession != rhs.key.hasSession { diffs.append("hasSession") }
             if lhs.key.isForcePulling != rhs.key.isForcePulling { diffs.append("isForcePulling") }
@@ -4575,6 +4753,7 @@ private struct ChatToolbarHost<Title: View, Trailing: View>: View, Equatable {
 /// mirrors the UIKit buildMenu exactly (incl. Compact Messages + the divider
 /// between Clear Chat and the iCloud actions from T-chat-menu-compact-entry).
 private struct ChatTrailingMenu: View, Equatable {
+    let allowsNewChat: Bool
     let messagesEmpty: Bool
     let hasSession: Bool
     let isForcePulling: Bool
@@ -4606,7 +4785,8 @@ private struct ChatTrailingMenu: View, Equatable {
     let onCopySessionData: () -> Void
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.messagesEmpty == rhs.messagesEmpty
+        lhs.allowsNewChat == rhs.allowsNewChat
+            && lhs.messagesEmpty == rhs.messagesEmpty
             && lhs.hasSession == rhs.hasSession
             && lhs.isForcePulling == rhs.isForcePulling
             && lhs.iCloudSyncEnabled == rhs.iCloudSyncEnabled
@@ -4626,11 +4806,13 @@ private struct ChatTrailingMenu: View, Equatable {
         }()
         #endif
         return Menu {
-            Button { onNewChat() } label: {
-                Label(String(localized: "New Chat"), systemImage: "square.and.pencil")
-            }
+            if allowsNewChat {
+                Button { onNewChat() } label: {
+                    Label(String(localized: "New Chat"), systemImage: "square.and.pencil")
+                }
 
-            Divider()
+                Divider()
+            }
 
             // [T-chat-menu-compact-entry] Compact above Clear Chat.
             Button { onCompact() } label: {
@@ -4638,10 +4820,12 @@ private struct ChatTrailingMenu: View, Equatable {
             }
             .disabled(messagesEmpty)
 
-            Button(role: .destructive) { onClearChat() } label: {
-                Label(String(localized: "Clear Chat"), systemImage: "trash")
+            if allowsNewChat {
+                Button(role: .destructive) { onClearChat() } label: {
+                    Label(String(localized: "Clear Chat"), systemImage: "trash")
+                }
+                .disabled(messagesEmpty)
             }
-            .disabled(messagesEmpty)
 
             Divider()
 
@@ -4754,6 +4938,7 @@ private struct ChatTrailingMenu: View, Equatable {
 /// button's intrinsic size so the system container wraps it like a plain
 /// toolbar icon).
 private struct ChatTrailingMenuButton: UIViewRepresentable {
+    let allowsNewChat: Bool
     let messagesEmpty: Bool
     let hasSession: Bool
     let isForcePulling: Bool
@@ -4787,6 +4972,7 @@ private struct ChatTrailingMenuButton: UIViewRepresentable {
 
     /// The displayed-state snapshot — the ONLY trigger for a menu rebuild.
     struct Key: Equatable {
+        let allowsNewChat: Bool
         let messagesEmpty: Bool
         let hasSession: Bool
         let isForcePulling: Bool
@@ -4800,7 +4986,8 @@ private struct ChatTrailingMenuButton: UIViewRepresentable {
     }
 
     private var key: Key {
-        Key(messagesEmpty: messagesEmpty, hasSession: hasSession,
+        Key(allowsNewChat: allowsNewChat,
+            messagesEmpty: messagesEmpty, hasSession: hasSession,
             isForcePulling: isForcePulling, iCloudSyncEnabled: iCloudSyncEnabled,
             memoryEnabled: memoryEnabled, speakEnabled: speakEnabled,
             showEnhancedCacheToggle: showEnhancedCacheToggle,
@@ -4854,23 +5041,30 @@ private struct ChatTrailingMenuButton: UIViewRepresentable {
     private static func buildMenu(key: Key, coordinator: Coordinator) -> UIMenu {
         var groups: [UIMenuElement] = []
 
-        groups.append(UIMenu(options: .displayInline, children: [
-            UIAction(title: String(localized: "New Chat"),
-                     image: UIImage(systemName: "square.and.pencil")) { _ in coordinator.parent.onNewChat() },
-        ]))
+        if key.allowsNewChat {
+            groups.append(UIMenu(options: .displayInline, children: [
+                UIAction(title: String(localized: "New Chat"),
+                         image: UIImage(systemName: "square.and.pencil")) { _ in coordinator.parent.onNewChat() },
+            ]))
+        }
 
         // [T-chat-menu-compact-entry] Compact sits ABOVE Clear Chat in its own
         // group with the destructive clear; the iCloud actions moved to a
         // separate inline group so a divider lands between Clear Chat and the
         // sync rows (user-requested layout).
-        groups.append(UIMenu(options: .displayInline, children: [
+        var conversationActions: [UIMenuElement] = [
             UIAction(title: String(localized: "Compact Messages"),
                      image: UIImage(systemName: "arrow.down.right.and.arrow.up.left"),
                      attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onCompact() },
-            UIAction(title: String(localized: "Clear Chat"),
-                     image: UIImage(systemName: "trash"),
-                     attributes: key.messagesEmpty ? [.destructive, .disabled] : [.destructive]) { _ in coordinator.parent.onClearChat() },
-        ]))
+        ]
+        if key.allowsNewChat {
+            conversationActions.append(
+                UIAction(title: String(localized: "Clear Chat"),
+                         image: UIImage(systemName: "trash"),
+                         attributes: key.messagesEmpty ? [.destructive, .disabled] : [.destructive]) { _ in coordinator.parent.onClearChat() }
+            )
+        }
+        groups.append(UIMenu(options: .displayInline, children: conversationActions))
 
         // Same gate as before: iOS 17+ (v2 sync engine) AND the user's
         // iCloud Sync toggle on.

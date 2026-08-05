@@ -18,7 +18,7 @@ struct SendPromptIntent: AppIntent {
                inputConnectionBehavior: .connectToPreviousIntentResult)
     var files: [IntentFile]?
 
-    @Parameter(title: "Session", description: "Existing session to continue. Leave empty for a new session.")
+    @Parameter(title: "Session", description: "Legacy compatibility field. Coke sends every prompt to Home.")
     var session: SessionEntity?
 
     @Parameter(title: "Model", description: "Specify a model or model group to use. Leave empty to use the app default.")
@@ -39,8 +39,8 @@ struct SendPromptIntent: AppIntent {
         // activeSessions Set non-empty and flip isActive=true. Once the real
         // sessionId lands we re-arm with the real id and drop the placeholder.
         // This is strictly no-op unless enhancedBackgroundEffective is on.
-        let placeholderSid: String? = (session == nil) ? "intent-eager:\(UUID().uuidString)" : nil
-        let eagerInitialSid = session?.id ?? placeholderSid ?? ""
+        let placeholderSid = "intent-eager:\(UUID().uuidString)"
+        let eagerInitialSid = placeholderSid
         var eagerArmed = false
         var eagerSkipReason: String? = nil
         if !eagerInitialSid.isEmpty {
@@ -49,6 +49,7 @@ struct SendPromptIntent: AppIntent {
             eagerArmed = r.armed
             eagerSkipReason = r.skipReason
         }
+        var turnAccepted = false
         // [T-ios-session-status-mismatch] Guarantee the eager placeholder is
         // dropped no matter how this perform() exits (throw / early return /
         // ensureSessionReturningId returns without a sessionId). Without this,
@@ -60,8 +61,8 @@ struct SendPromptIntent: AppIntent {
         // $isProcessing sink via loadSession + send(). setInactive is
         // idempotent so the explicit swap path (line ~93) is unaffected.
         defer {
-            if let placeholder = placeholderSid, eagerArmed {
-                SessionActivityTracker.shared.setInactive(placeholder,
+            if !turnAccepted, eagerArmed {
+                SessionActivityTracker.shared.setInactive(placeholderSid,
                     source: "SendPromptIntent.eager.cleanupDefer")
             }
         }
@@ -83,71 +84,123 @@ struct SendPromptIntent: AppIntent {
             eagerKeepAliveSkippedReason: eagerSkipReason
         )
 
-        let vm: AIChatViewModel
-        let isNewSession: Bool
-        if let session = session {
-            let (cached, _) = ViewModelCache.shared.getOrCreate(for: session.id)
-            vm = cached
-            await vm.loadSession()
-            isNewSession = false
-        } else {
-            vm = ViewModelCache.shared.createDraft()
-            isNewSession = true
+        // Coke has one canonical Home. The helper is shared with CokeRoot and
+        // serializes first creation, so a headless Shortcut cannot mint a hidden
+        // second session during cold launch.
+        let resolvedHome: (vm: AIChatViewModel, created: Bool)
+        do {
+            resolvedHome = try await CokeHomeConversation.resolveViewModel(source: "shortcut")
+        } catch {
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "home.resolve.failed")
+            throw error
         }
-
-        // For new sessions, create the DB record first
-        if isNewSession {
-            vm.sessionSource = "shortcut"
-            await vm.ensureSessionReturningId()
-            // [T-shortcuts-eager-keepalive] Real id now known — re-arm with it
-            // (keeps activeSessions non-empty across the swap) and drop the
-            // placeholder so it doesn't linger. Re-arm is idempotent when the
-            // engine is already running.
-            if let placeholder = placeholderSid, let realSid = vm.sessionId {
-                BackgroundKeepAliveManager.shared.armEagerlyForShortcut(
-                    sessionId: realSid, caller: "SendPromptIntent.swap")
-                SessionActivityTracker.shared.setInactive(placeholder,
-                    source: "SendPromptIntent.eager.placeholderSwap")
+        let vm = resolvedHome.vm
+        let isNewSession = resolvedHome.created
+        let bindingStore = ProviderConfigStore.shared
+        guard let dispatchSessionID = vm.sessionId else {
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "home.missingSessionId")
+            throw CokeHomeConversationError.homeUnavailable
+        }
+        if let model {
+            do {
+                _ = try model.validatedSessionModelBinding(
+                    sessionId: dispatchSessionID,
+                    store: bindingStore
+                )
+            } catch {
+                ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "model.invalid")
+                throw error
             }
         }
 
-        // Apply model override if specified (nil = use app default, backward-compatible)
-        if let modelSelection = model, let sid = vm.sessionId {
-            let store = ProviderConfigStore.shared
-            if let binding = modelSelection.toSessionModelBinding(sessionId: sid, store: store) {
-                store.setBinding(binding, for: sid)
+        let stagedAttachments: [InputAttachment]
+        do {
+            stagedAttachments = try CokeExternalAttachmentStager.stage(
+                (files ?? []).map { file in
+                    let name = Self.resolvedFileName(for: file)
+                    return CokeExternalAttachmentPayload(
+                        data: file.data,
+                        fileName: name,
+                        sourceDescription: name
+                    )
+                },
+                on: vm
+            )
+        } catch {
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "attachments.invalid")
+            throw error
+        }
+        var attachmentsTransferredToTurn = false
+        defer {
+            if !attachmentsTransferredToTurn {
+                AIChatViewModel.cleanupAttachmentFiles(stagedAttachments)
             }
         }
+        var bindingSessionID: String?
+        var previousBinding: SessionModelBinding?
+        var capturedBindingSnapshot = false
+        var appliedModelOverride = false
 
-        // Add file attachments if provided
-        if let intentFiles = files {
-            for file in intentFiles {
-                let name = Self.resolvedFileName(for: file)
-                vm.addDataAttachment(data: file.data, fileName: name)
-            }
-        }
-
-        // Send the prompt
-        vm.inputText = prompt
-        vm.send()
-
-        let sid = vm.sessionId ?? "unknown"
-
-        // Resolve actual model from session binding (matches what the agent loop uses)
-        var modelName = vm.selectedModel.displayName
-        let store = ProviderConfigStore.shared
-        if let binding = store.binding(for: sid) {
-            switch binding.primarySource {
-            case .group(_, let resolvedEntryId):
-                if let entry = store.entry(for: resolvedEntryId) {
-                    modelName = entry.model.displayName
+        let turn: CokeHomeTurnHandle
+        do {
+            turn = try await CokeHomeConversation.dispatchTurn(
+                on: vm,
+                text: prompt,
+                validate: { home in
+                    if let modelSelection = model, let sid = home.sessionId {
+                        let binding = try modelSelection.validatedSessionModelBinding(
+                            sessionId: sid,
+                            store: bindingStore
+                        )
+                        // Snapshot only after this request owns the FIFO slot. An
+                        // earlier queued turn may have legitimately changed Home.
+                        bindingSessionID = sid
+                        previousBinding = bindingStore.binding(for: sid)
+                        capturedBindingSnapshot = true
+                        bindingStore.setBinding(binding, for: sid)
+                        appliedModelOverride = true
+                    }
                 }
-            case .directEntry(let modelEntryId, _):
-                if let entry = store.entry(for: modelEntryId) {
-                    modelName = entry.model.displayName
+            ) { home in
+                // Attach only after FIFO ownership; the all-or-none cache batch
+                // was prepared without borrowing the visible composer.
+                home.sessionSource = "shortcut"
+                if !stagedAttachments.isEmpty {
+                    home.attachments.append(contentsOf: stagedAttachments)
                 }
             }
+            turnAccepted = true
+            attachmentsTransferredToTurn = true
+            if eagerArmed {
+                CokeHomeConversation.releaseActivityReservation(
+                    placeholderSid,
+                    when: turn,
+                    source: "SendPromptIntent.eager.turnCompleted"
+                )
+            }
+        } catch {
+            // prepare() runs before context admission. If send is rejected,
+            // restore the exact pre-turn binding; accepted turns intentionally
+            // keep their requested model for Home.
+            if appliedModelOverride,
+               capturedBindingSnapshot,
+               let bindingSessionID {
+                if let previousBinding {
+                    bindingStore.setBinding(previousBinding, for: bindingSessionID)
+                } else {
+                    bindingStore.removeBinding(for: bindingSessionID)
+                }
+            }
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "dispatch.failed")
+            throw error
         }
+
+        let sid = turn.sessionID
+
+        let modelName = CokeHomeConversation.turnStatus(
+            for: sid,
+            turnID: turn.turnID
+        )?.modelName ?? vm.selectedModel.displayName
 
         // Local notification: task started
         let promptPreview = String(prompt.prefix(50))
@@ -159,15 +212,28 @@ struct SendPromptIntent: AppIntent {
         )
 
         if waitForResult {
-            // Synchronous mode: wait for the agent to finish, then return the full response
-            for await processing in vm.$isProcessing.values {
-                if !processing { break }
+            // The dispatcher snapshots this exact turn's response before the
+            // next external producer receives the Home slot.
+            let completion = await turn.completion.value
+            let responseText: String
+            do {
+                responseText = try completion.validatedResponse()
+            } catch {
+                ShortcutRunTracker.markCompleted(
+                    recordId: pendingId,
+                    reason: "waitForResult.failed"
+                )
+                ShortcutNotification.post(
+                    id: "shortcut-failed-\(sid)",
+                    title: "Minis Task Failed",
+                    body: error.localizedDescription,
+                    sessionId: sid
+                )
+                throw error
             }
 
             // [T-shortcuts-diag-and-pending] Loop finished.
             ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "waitForResult.done")
-
-            let responseText = Self.extractResponseText(from: vm)
 
             ShortcutNotification.post(
                 id: "shortcut-done-\(sid)",
@@ -178,6 +244,7 @@ struct SendPromptIntent: AppIntent {
 
             let result = SendPromptResult(
                 sessionId: sid,
+                turnId: turn.turnID,
                 modelName: modelName,
                 status: "Completed",
                 isNewSession: isNewSession,
@@ -192,14 +259,28 @@ struct SendPromptIntent: AppIntent {
         let capturedSid = sid
         let capturedPendingId = pendingId
         Task { @MainActor in
-            for await processing in vm.$isProcessing.values {
-                if !processing { break }
+            let completion = await turn.completion.value
+            guard let responseText = completion.responseText,
+                  completion.failureDescription == nil else {
+                let failure = completion.failureDescription
+                    ?? "Coke finished without returning a response."
+                ShortcutRunTracker.markCompleted(
+                    recordId: capturedPendingId,
+                    reason: "async.failed"
+                )
+                ShortcutNotification.post(
+                    id: "shortcut-failed-\(capturedSid)",
+                    title: "Minis Task Failed",
+                    body: failure,
+                    sessionId: capturedSid
+                )
+                return
             }
 
             // [T-shortcuts-diag-and-pending] Loop finished.
             ShortcutRunTracker.markCompleted(recordId: capturedPendingId, reason: "async.done")
 
-            let summary = String(Self.extractResponseText(from: vm).prefix(200))
+            let summary = String(responseText.prefix(200))
 
             ShortcutNotification.post(
                 id: "shortcut-done-\(capturedSid)",
@@ -211,6 +292,7 @@ struct SendPromptIntent: AppIntent {
 
         let result = SendPromptResult(
             sessionId: sid,
+            turnId: turn.turnID,
             modelName: modelName,
             status: "Running",
             isNewSession: isNewSession,

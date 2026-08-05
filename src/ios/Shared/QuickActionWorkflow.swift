@@ -58,6 +58,7 @@ final class QuickActionWorkflow: ObservableObject {
     }
 
     @Published private(set) var state: State = .idle
+    private(set) var isPausedForBlockingOverlay = false
 
     private var retryCount = 0
     private let maxRetries = 2
@@ -81,6 +82,7 @@ final class QuickActionWorkflow: ObservableObject {
             logger.info("start action=\(String(describing: action)) — clearing stale prevState=\(stateLabel)")
         }
         retryCount = 0
+        isPausedForBlockingOverlay = false
         state = .ensuringHome(action)
         scheduleEnsureHomeTimeout(action: action)
     }
@@ -106,12 +108,33 @@ final class QuickActionWorkflow: ObservableObject {
         state = .waitingForChatMount(action, targetSessionId: id)
     }
 
+    /// Coke can replace a deleted canonical Home while a camera/voice action
+    /// is already targeting its old id. Rebind that in-flight action to the
+    /// replacement instead of waiting for a view that can never mount.
+    func rebindActiveTargetSession(_ id: String) {
+        let action: ChatLaunchAction
+        switch state {
+        case .waitingForChatMount(let currentAction, _),
+             .chatReady(let currentAction, _):
+            action = currentAction
+        default:
+            return
+        }
+        logger.info("rebindActiveTargetSession id=\(id) prevState=\(stateLabel)")
+        state = .pendingDispatch(action)
+        attachTargetSession(id)
+    }
+
     /// Step 3 — AIChatView's `.onChange(of: state)` (or its mount
     /// observer) calls this once it confirms `vm.sessionId == target`
     /// AND the view is visible. Workflow advances to `chatReady` so
     /// the view's observer picks up the action and flips the cover's
     /// presentation binding. Also arms the retry timer.
     func markChatReady(sessionId: String) {
+        guard !isPausedForBlockingOverlay else {
+            logger.info("markChatReady ignored while a blocking overlay is present")
+            return
+        }
         guard case .waitingForChatMount(let action, let targetId) = state else { return }
         guard sessionId == targetId else {
             logger.info("markChatReady sid=\(sessionId) ≠ target=\(targetId); ignoring")
@@ -146,6 +169,26 @@ final class QuickActionWorkflow: ObservableObject {
         logger.info("reset reason=\(reason) prevState=\(stateLabel)")
         state = .idle
         retryCount = 0
+        isPausedForBlockingOverlay = false
+    }
+
+    /// A permission/config/lock presentation can arrive after Home already
+    /// attached the target. Demote the workflow to `pendingDispatch` so no
+    /// AIChat receiver can apply the action underneath the blocker; Home will
+    /// attach the canonical target again after dismissal.
+    func pauseForBlockingOverlay() {
+        isPausedForBlockingOverlay = true
+        switch state {
+        case .waitingForChatMount(let action, _), .chatReady(let action, _):
+            logger.info("pauseForBlockingOverlay — demoting \(stateLabel) to pendingDispatch")
+            state = .pendingDispatch(action)
+        default:
+            break
+        }
+    }
+
+    func resumeAfterBlockingOverlay() {
+        isPausedForBlockingOverlay = false
     }
 
     // MARK: - Timers

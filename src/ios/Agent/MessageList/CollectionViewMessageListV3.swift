@@ -34,6 +34,10 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
     var maxContentWidth: CGFloat
     var floatingBarHeight: CGFloat
     var inputBarHeight: CGFloat
+    /// Coke keeps runtime state in the model but renders only ordinary chat
+    /// content. This value must be passed explicitly because every
+    /// UIHostingConfiguration below owns an independent SwiftUI environment.
+    var showsOperationalBlocks: Bool = true
 
     func makeUIViewController(context: Context) -> MessageListViewController {
         let vc = MessageListViewController()
@@ -71,6 +75,7 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
         coord.onForceSync = onForceSync
         coord.onScreenshotImage = onScreenshotImage
         coord.maxContentWidth = maxContentWidth
+        coord.updatePresentationPolicy(showsOperationalBlocks: showsOperationalBlocks)
 
         // Bottom inset base = input bar + tool bar overlay height + breathing room.
         // applySubViewportCompensation is the only writer of cv.contentInset.bottom;
@@ -335,6 +340,7 @@ private struct BridgedAssistantBlockV3: View {
 /// V3: No GeometryReader. Sheet moved to zero-size overlay to prevent
 /// inflated self-sizing from sheet-capable view modifiers.
 private struct BridgedAssistantFooterV3: View {
+    @Environment(\.chatShowsOperationalBlocks) private var showsOperationalBlocks
     @ObservedObject var message: ChatMessage
     @ObservedObject var bridge: CellStateBridgeV2
     var maxWidth: CGFloat
@@ -365,23 +371,32 @@ private struct BridgedAssistantFooterV3: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !showsOperationalBlocks, let error = message.error {
+                Text(error)
+                    .font(.body)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
             // Typing indicator
-            if bridge.isActiveMessage && (!hasVisibleContent || message.isAwaitingModelResponse) {
+            if showsOperationalBlocks
+                && bridge.isActiveMessage
+                && (!hasVisibleContent || message.isAwaitingModelResponse) {
                 TypingIndicator()
             }
 
             // Inline error
-            if let error = message.error {
+            if showsOperationalBlocks, let error = message.error {
                 inlineError(error)
             }
 
             // Resume banner
-            if bridge.canResume && message.error == nil {
+            if showsOperationalBlocks && bridge.canResume && message.error == nil {
                 resumeBanner
             }
 
             // Token usage
-            if message.streamInterruptCount > 0 || bridge.showUsage {
+            if showsOperationalBlocks
+                && (message.streamInterruptCount > 0 || bridge.showUsage) {
                 HStack(spacing: 6) {
                     if message.streamInterruptCount > 0 {
                         streamInterruptBadge(message.streamInterruptCount)
@@ -405,7 +420,8 @@ private struct BridgedAssistantFooterV3: View {
         // Both .sheet and .contextMenu wrap the view in interaction containers that
         // report inflated heights to systemLayoutSizeFitting, causing height oscillation.
         .overlay {
-            Color.clear.frame(width: 0, height: 0)
+            if showsOperationalBlocks {
+                Color.clear.frame(width: 0, height: 0)
                 .contextMenu {
                     Button {
                         let text = message.blocks
@@ -463,6 +479,7 @@ private struct BridgedAssistantFooterV3: View {
                         .filter { if case .text = $0.kind { return true }; return false }
                         .map(\.content).joined(separator: "\n\n"))
                 }
+            }
         }
     }
 
@@ -631,6 +648,15 @@ extension CollectionViewMessageListV3 {
         var onScreenshotImage: ((UIImage) -> Void)?
         var maxContentWidth: CGFloat = 0
         var lastInputFocused: Bool = false
+        private var showsOperationalBlocks = true
+
+        func updatePresentationPolicy(showsOperationalBlocks: Bool) {
+            guard self.showsOperationalBlocks != showsOperationalBlocks else { return }
+            self.showsOperationalBlocks = showsOperationalBlocks
+            if let messages = vm?.messages {
+                applySnapshot(messages: messages, caller: "presentation-policy")
+            }
+        }
 
         #if DEBUG
         deinit {
@@ -973,6 +999,7 @@ extension CollectionViewMessageListV3 {
                     // explicitly on every hosting config.
                     // [T-ios-tool-capsule-vm-envobject-crash]
                     .environmentObject(vm)
+                    .environment(\.chatShowsOperationalBlocks, showsOperationalBlocks)
                 }.minSize(width: 0, height: 0).margins(.all, 0)
                 cell.applyContentConfiguration(config)
 
@@ -984,6 +1011,7 @@ extension CollectionViewMessageListV3 {
                     BridgedAssistantHeaderV3(message: message, maxWidth: width)
                         .transaction { $0.disablesAnimations = true }
                         .environmentObject(vm)
+                        .environment(\.chatShowsOperationalBlocks, showsOperationalBlocks)
                 }.minSize(width: 0, height: 0).margins(.all, 0)
                 cell.applyContentConfiguration(config)
 
@@ -1008,6 +1036,7 @@ extension CollectionViewMessageListV3 {
                     )
                     .transaction { $0.disablesAnimations = true }
                     .environmentObject(vm)
+                    .environment(\.chatShowsOperationalBlocks, showsOperationalBlocks)
                 }.minSize(width: 0, height: 0).margins(.all, 0)
                 cell.applyContentConfiguration(config)
 
@@ -1024,6 +1053,7 @@ extension CollectionViewMessageListV3 {
                     )
                     .transaction { $0.disablesAnimations = true }
                     .environmentObject(vm)
+                    .environment(\.chatShowsOperationalBlocks, showsOperationalBlocks)
                 }.minSize(width: 0, height: 0).margins(.all, 0)
                 cell.applyContentConfiguration(config)
             }
@@ -1177,8 +1207,16 @@ extension CollectionViewMessageListV3 {
                 return SessionActivityTracker.shared.isActive(sid)
             }()
             bridge.canResume = isLast ? (vm.canResume && !vm.isProcessing && !trackerActive) : false
-            bridge.onResume = isLast ? { [weak self] in self?.onResume?() } : nil
-            bridge.onWithdraw = message.isQueued ? { [weak self] in self?.onWithdraw?(message.id) } : nil
+            if isLast, let onResume {
+                bridge.onResume = { onResume() }
+            } else {
+                bridge.onResume = nil
+            }
+            if message.isQueued, let onWithdraw {
+                bridge.onWithdraw = { onWithdraw(message.id) }
+            } else {
+                bridge.onWithdraw = nil
+            }
             // "Read from Start": replay this whole reply via TTS. Only for assistant
             // messages; disabled while it's the actively-streaming reply.
             bridge.isStreaming = isActive
@@ -1239,15 +1277,23 @@ extension CollectionViewMessageListV3 {
             if message.isCompactedHistory || message.role == .compactDivider || message.role == .systemInfo {
                 bridge.onRetry = nil; bridge.onEdit = nil; bridge.onCompact = nil
             } else if !vm.isProcessing && !vm.isCompacting {
-                if message.role == .user {
-                    bridge.onRetry = { retryMsg?(message.id) }
-                } else if isLast {
-                    bridge.onRetry = { retryLast?() }
+                if message.role == .user, let retryMsg {
+                    bridge.onRetry = { retryMsg(message.id) }
+                } else if isLast, let retryLast {
+                    bridge.onRetry = { retryLast() }
                 } else {
                     bridge.onRetry = nil
                 }
-                bridge.onEdit = message.role == .user ? { edit?(message.id) } : nil
-                bridge.onCompact = { compact?(message.id) }
+                if message.role == .user, let edit {
+                    bridge.onEdit = { edit(message.id) }
+                } else {
+                    bridge.onEdit = nil
+                }
+                if let compact {
+                    bridge.onCompact = { compact(message.id) }
+                } else {
+                    bridge.onCompact = nil
+                }
             } else {
                 bridge.onRetry = nil; bridge.onEdit = nil; bridge.onCompact = nil
             }
@@ -2004,11 +2050,26 @@ extension CollectionViewMessageListV3 {
             var newItems: [MessageListItem] = []
             for message in messages {
                 switch message.role {
-                case .user, .compactDivider, .systemInfo:
+                case .user:
                     newItems.append(.wholeMessage(message.id))
+                case .compactDivider, .systemInfo:
+                    if showsOperationalBlocks {
+                        newItems.append(.wholeMessage(message.id))
+                    }
                 case .assistant:
-                    newItems.append(.assistantHeader(message.id))
-                    for block in message.blocks {
+                    let visibleBlocks = showsOperationalBlocks
+                        ? message.blocks
+                        : message.blocks.filter { block in
+                            if case .text = block.kind { return true }
+                            return false
+                        }
+                    // A tool-only assistant turn is runtime state, not an
+                    // ordinary message. Omit both its blocks and orphaned
+                    // header in Coke until a text block exists.
+                    if showsOperationalBlocks || !visibleBlocks.isEmpty {
+                        newItems.append(.assistantHeader(message.id))
+                    }
+                    for block in visibleBlocks {
                         newItems.append(.assistantBlock(message.id, block.id))
                     }
                     // Only emit a footer cell when it will actually render
@@ -2023,7 +2084,8 @@ extension CollectionViewMessageListV3 {
                         || message.error != nil
                         || message.streamInterruptCount > 0
                         || (cellBridges[message.id]?.showUsage == true)
-                    if needsFooter {
+                    if (showsOperationalBlocks && needsFooter)
+                        || (!showsOperationalBlocks && message.error != nil) {
                         newItems.append(.assistantFooter(message.id))
                     }
                 }

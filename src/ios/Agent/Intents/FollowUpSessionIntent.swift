@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 
 private let logger = AppLogger(category: "FollowUpIntent")
 
-/// Sends a follow-up prompt to an existing session, continuing the conversation.
+/// Sends a follow-up prompt to Coke Home. The Session parameter remains for
+/// existing Shortcut definitions but no longer selects another conversation.
 struct FollowUpSessionIntent: AppIntent {
     static var title: LocalizedStringResource = "Follow Up Session"
     static var description = IntentDescription("Sends a follow-up prompt to an existing Minis session, continuing the conversation with the AI agent.")
@@ -35,8 +36,19 @@ struct FollowUpSessionIntent: AppIntent {
         // publisher never fires before suspend and silent-audio keep-alive
         // never starts. Arm it HERE, synchronously, before any await —
         // strictly no-op unless the user has enhancedBackgroundEffective on.
+        let placeholderSid = "intent-eager:\(UUID().uuidString)"
+        let eagerSessionID = placeholderSid
         let eagerResult = BackgroundKeepAliveManager.shared.armEagerlyForShortcut(
-            sessionId: session.id, caller: "FollowUpSessionIntent")
+            sessionId: eagerSessionID, caller: "FollowUpSessionIntent")
+        var turnAccepted = false
+        defer {
+            if !turnAccepted, eagerResult.armed {
+                SessionActivityTracker.shared.setInactive(
+                    placeholderSid,
+                    source: "FollowUpSessionIntent.eager.cleanupDefer"
+                )
+            }
+        }
         // [T-shortcuts-diag-and-pending] Snapshot everything relevant to a
         // future post-mortem AND write a persistent pending-run marker that
         // the completion observer below clears once the agent loop finishes.
@@ -44,62 +56,82 @@ struct FollowUpSessionIntent: AppIntent {
         // record stays and the next foreground scan surfaces guidance.
         ShortcutRunTracker.logPerformEntry(
             intent: "FollowUpSessionIntent",
-            sessionId: session.id,
+            sessionId: eagerSessionID,
             eagerKeepAliveArmed: eagerResult.armed,
             eagerKeepAliveSkippedReason: eagerResult.skipReason
         )
         let pendingId = ShortcutRunTracker.markPending(
             intent: "FollowUpSessionIntent",
-            sessionId: session.id,
+            sessionId: eagerSessionID,
             eagerKeepAliveArmed: eagerResult.armed,
             eagerKeepAliveSkippedReason: eagerResult.skipReason
         )
 
-        let (vm, isNew) = ViewModelCache.shared.getOrCreate(for: session.id)
-        if isNew {
-            await vm.loadSession()
+        let resolvedHome: (vm: AIChatViewModel, created: Bool)
+        do {
+            resolvedHome = try await CokeHomeConversation.resolveViewModel(source: "shortcut")
+        } catch {
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "home.resolve.failed")
+            throw error
         }
+        let vm = resolvedHome.vm
 
-        // Wait if session is currently processing
-        if vm.isProcessing {
-            for await processing in vm.$isProcessing.values {
-                if !processing { break }
+        let stagedAttachments: [InputAttachment]
+        do {
+            stagedAttachments = try CokeExternalAttachmentStager.stage(
+                (files ?? []).map { file in
+                    let name = SendPromptIntent.resolvedFileName(for: file)
+                    return CokeExternalAttachmentPayload(
+                        data: file.data,
+                        fileName: name,
+                        sourceDescription: name
+                    )
+                },
+                on: vm
+            )
+        } catch {
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "attachments.invalid")
+            throw error
+        }
+        var attachmentsTransferredToTurn = false
+        defer {
+            if !attachmentsTransferredToTurn {
+                AIChatViewModel.cleanupAttachmentFiles(stagedAttachments)
             }
         }
 
-        // Add file attachments if provided
-        logger.info("📎 FollowUp files param: \(files == nil ? "nil" : "\(files!.count) files")")
-        if let intentFiles = files {
-            for (i, file) in intentFiles.enumerated() {
-                let name = SendPromptIntent.resolvedFileName(for: file)
-                let dataSize = file.data.count
-                logger.info("📎 FollowUp file[\(i)]: name=\(name) dataSize=\(dataSize) type=\(file.type?.identifier ?? "nil")")
-                vm.addDataAttachment(data: file.data, fileName: name)
+        let turn: CokeHomeTurnHandle
+        do {
+            turn = try await CokeHomeConversation.dispatchTurn(
+                on: vm,
+                text: prompt
+            ) { home in
+                home.sessionSource = "shortcut"
+                if !stagedAttachments.isEmpty {
+                    home.attachments.append(contentsOf: stagedAttachments)
+                }
             }
+            turnAccepted = true
+            attachmentsTransferredToTurn = true
+            if eagerResult.armed {
+                CokeHomeConversation.releaseActivityReservation(
+                    placeholderSid,
+                    when: turn,
+                    source: "FollowUpSessionIntent.eager.turnCompleted"
+                )
+            }
+        } catch {
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "dispatch.failed")
+            throw error
         }
-        logger.info("📎 FollowUp vm.attachments after add: \(vm.attachments.count)")
-
-        vm.inputText = prompt
-        vm.send()
         logger.info("📎 FollowUp send() called, isProcessing=\(vm.isProcessing)")
 
-        let sid = vm.sessionId ?? session.id
+        let sid = turn.sessionID
 
-        // Resolve model name
-        var modelName = vm.selectedModel.displayName
-        let store = ProviderConfigStore.shared
-        if let binding = store.binding(for: sid) {
-            switch binding.primarySource {
-            case .group(_, let resolvedEntryId):
-                if let entry = store.entry(for: resolvedEntryId) {
-                    modelName = entry.model.displayName
-                }
-            case .directEntry(let modelEntryId, _):
-                if let entry = store.entry(for: modelEntryId) {
-                    modelName = entry.model.displayName
-                }
-            }
-        }
+        let modelName = CokeHomeConversation.turnStatus(
+            for: sid,
+            turnID: turn.turnID
+        )?.modelName ?? vm.selectedModel.displayName
 
         let promptPreview = String(prompt.prefix(50))
         ShortcutNotification.post(
@@ -110,16 +142,27 @@ struct FollowUpSessionIntent: AppIntent {
         )
 
         if waitForResult {
-            // Synchronous mode: wait for completion
-            for await processing in vm.$isProcessing.values {
-                if !processing { break }
+            let completion = await turn.completion.value
+            let responseText: String
+            do {
+                responseText = try completion.validatedResponse()
+            } catch {
+                ShortcutRunTracker.markCompleted(
+                    recordId: pendingId,
+                    reason: "waitForResult.failed"
+                )
+                ShortcutNotification.post(
+                    id: "shortcut-followup-failed-\(sid)",
+                    title: "Minis: Follow-up Failed",
+                    body: error.localizedDescription,
+                    sessionId: sid
+                )
+                throw error
             }
 
             // [T-shortcuts-diag-and-pending] Loop finished — clear the pending
             // record so the next foreground scan doesn't flag it as orphaned.
             ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "waitForResult.done")
-
-            let responseText = SendPromptIntent.extractResponseText(from: vm)
 
             ShortcutNotification.post(
                 id: "shortcut-followup-done-\(sid)",
@@ -130,9 +173,10 @@ struct FollowUpSessionIntent: AppIntent {
 
             let result = SendPromptResult(
                 sessionId: sid,
+                turnId: turn.turnID,
                 modelName: modelName,
                 status: "Completed",
-                isNewSession: false,
+                isNewSession: resolvedHome.created,
                 prompt: prompt,
                 responseText: responseText
             )
@@ -144,8 +188,22 @@ struct FollowUpSessionIntent: AppIntent {
         let capturedSid = sid
         let capturedPendingId = pendingId
         Task { @MainActor in
-            for await processing in vm.$isProcessing.values {
-                if !processing { break }
+            let completion = await turn.completion.value
+            guard let responseText = completion.responseText,
+                  completion.failureDescription == nil else {
+                let failure = completion.failureDescription
+                    ?? "Coke finished without returning a response."
+                ShortcutRunTracker.markCompleted(
+                    recordId: capturedPendingId,
+                    reason: "async.failed"
+                )
+                ShortcutNotification.post(
+                    id: "shortcut-followup-failed-\(capturedSid)",
+                    title: "Minis: Follow-up Failed",
+                    body: failure,
+                    sessionId: capturedSid
+                )
+                return
             }
 
             // [T-shortcuts-diag-and-pending] Loop finished — clear the pending
@@ -155,7 +213,7 @@ struct FollowUpSessionIntent: AppIntent {
             // toggle snapshot.
             ShortcutRunTracker.markCompleted(recordId: capturedPendingId, reason: "async.done")
 
-            let summary = String(SendPromptIntent.extractResponseText(from: vm).prefix(200))
+            let summary = String(responseText.prefix(200))
 
             ShortcutNotification.post(
                 id: "shortcut-followup-done-\(capturedSid)",
@@ -167,12 +225,13 @@ struct FollowUpSessionIntent: AppIntent {
 
         let result = SendPromptResult(
             sessionId: sid,
+            turnId: turn.turnID,
             modelName: modelName,
             status: "Running",
-            isNewSession: false,
+            isNewSession: resolvedHome.created,
             prompt: prompt
         )
 
-        return .result(value: result, dialog: "Follow-up sent to \(session.displayName) with \(modelName).")
+        return .result(value: result, dialog: "Follow-up sent to Coke Home with \(modelName).")
     }
 }

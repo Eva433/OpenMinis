@@ -45,9 +45,11 @@ struct AssistantMenuKey: Equatable {
 }
 
 /// Value key for the tool-capsule long-press menu. `blockId` identifies the
-/// tool; `isProcessing` toggles the "Re-run From Here" branch. The clipboard
-/// dump is built lazily at tap time and deliberately excluded from the key.
+/// tool; processing and the settlement/durability barrier toggle the
+/// "Re-run From Here" branch. The clipboard dump is built lazily at tap time
+/// and deliberately excluded from the key.
 struct ToolMenuKey: Equatable {
     let blockId: UUID
     let isProcessing: Bool
+    let mutationBarrierActive: Bool
 }

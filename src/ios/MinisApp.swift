@@ -148,7 +148,7 @@ struct MinisApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                ContentView()
+                CokeRootView()
                     .overlay(alignment: .top) {
                         BackgroundInterruptionBanner()
                     }
@@ -364,6 +364,13 @@ struct MinisApp: App {
             Task { @MainActor in
                 await Task.yield()
 
+                // ContentView used to own this Sync v2 cadence flag. Coke's
+                // root replaces that view, so keep the process-level lifecycle
+                // source of truth here where it survives either app shell.
+                if #available(iOS 17.0, *) {
+                    SyncCore.shared.isAppInBackground = false
+                }
+
                 ViewModelCache.shared.resumeAllStreamingUI()
 
                 SessionLockStore.shared.evaluateAppLock()
@@ -460,6 +467,9 @@ struct MinisApp: App {
         case .inactive:
             let remaining = UIApplication.shared.backgroundTimeRemaining
             lifecycleLog.info("[Lifecycle] → Inactive (remaining: \(Self.formatTimeRemaining(remaining)))")
+            if #available(iOS 17.0, *) {
+                SyncCore.shared.isAppInBackground = true
+            }
             CrashReporter.shared.updateMarkerPhase(phase: "inactive")
             ViewModelCache.shared.suspendAllStreamingUI()
             // Privacy screen in task switcher when app lock is enabled
@@ -471,6 +481,9 @@ struct MinisApp: App {
             backgroundEntryDate = Date()
             let remaining = UIApplication.shared.backgroundTimeRemaining
             lifecycleLog.info("[Lifecycle] → Background (remaining: \(Self.formatTimeRemaining(remaining)))")
+            if #available(iOS 17.0, *) {
+                SyncCore.shared.isAppInBackground = true
+            }
             CrashReporter.shared.updateMarkerPhase(phase: "background")
             shareCoordinator.clearBufferIfStale()
             // Sync the app-icon badge to the current running-task count

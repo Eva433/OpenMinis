@@ -43,6 +43,10 @@ final class ChatMessage: Identifiable, ObservableObject {
     @Published var blocks: [AssistantBlock] = []
     /// Error that terminated this assistant turn (nil = no error).
     @Published var error: String?
+    /// Transient exact-turn outcome used by Coke's serialized external
+    /// dispatcher. Stop cleanup may preserve useful partial text for Resume,
+    /// but that partial must never be reported as a completed automation.
+    var wasCancelledByUser = false
     /// Number of mid-stream auto-retries that completed successfully before this turn finished.
     /// Shown as a small badge in the UI. Reset to 0 when the user manually retries.
     @Published var streamInterruptCount: Int = 0
@@ -115,6 +119,20 @@ struct QueuedPrompt: Identifiable {
     let text: String
     let attachments: [InputAttachment]
     let timestamp = Date()
+    /// UI-owned queued prompts are restored to the visible composer when a
+    /// compaction is stopped or their confirmed INSERT fails. Headless
+    /// Coke/Shortcut payloads must never overwrite the user's preserved draft.
+    let restoresToComposerOnCancellation: Bool
+
+    init(
+        text: String,
+        attachments: [InputAttachment],
+        restoresToComposerOnCancellation: Bool = true
+    ) {
+        self.text = text
+        self.attachments = attachments
+        self.restoresToComposerOnCancellation = restoresToComposerOnCancellation
+    }
 }
 
 /// Token usage for the current assistant turn.
@@ -419,4 +437,3 @@ struct InputAttachment: Identifiable {
         )
     }
 }
-

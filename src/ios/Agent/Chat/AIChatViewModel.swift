@@ -522,6 +522,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// since the composer was last cleared" and flip the remembered
     /// input-mode preference back to "text".
     var voiceUsedInComposition = false
+    /// Scoped true only while an AppIntent/CLI payload is passed through the
+    /// normal send pipeline. Such text was not composed in the visible UI and
+    /// must not change the user's remembered voice/text preference or typed
+    /// vocabulary corpus.
+    /// Scoped by `sendExternalPayloadPreservingComposer`; internal so the
+    /// compaction extension can preserve external queue ownership.
+    var isExternalPayloadDispatch = false
     @Published var inputText = "" {
         didSet {
             if inputText.isEmpty && !oldValue.isEmpty {
@@ -1897,7 +1904,14 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     /// Session ID for persistence integration. Set by the view on appear.
     var sessionId: String? {
-        didSet { browserTabPool.sessionId = sessionId }
+        didSet {
+            browserTabPool.sessionId = sessionId
+            if sessionId != oldValue {
+                agentCheckpointPersistenceFailed = false
+                cancellationPersistenceOutstandingCount = 0
+                cancellationPersistenceBatchFailed = false
+            }
+        }
     }
 
     /// The draft ID assigned by the parent view (e.g. "__new__<UUID>").
@@ -1974,8 +1988,26 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     // `internal` (not `private`): the +Compaction extension's
     // schedulePostCompactDrain() runs the post-compact queue drain on this
     // task so cancel() can stop it. [T-compact-queued-drain]
-    var currentTask: Task<Void, Never>?
-    var compactTask: Task<Void, Never>?
+    @Published private(set) var taskCoordinationGeneration: UInt64 = 0
+    var currentTask: Task<Void, Never>? {
+        didSet { taskCoordinationGeneration &+= 1 }
+    }
+    var compactTask: Task<Void, Never>? {
+        didSet { taskCoordinationGeneration &+= 1 }
+    }
+    /// Latest serialized persistence job spawned by cancellation cleanup.
+    /// External dispatch waits on this handle after `currentTask` settles so
+    /// the next FIFO turn cannot race a still-uncommitted partial assistant.
+    var cancellationPersistenceTask: Task<Void, Never>? {
+        didSet { taskCoordinationGeneration &+= 1 }
+    }
+    /// True task-settlement handle for responsive Stop. `cancel()` clears the
+    /// public processing flags immediately, but external/Home producers await
+    /// this task before starting another turn on the same VM.
+    @Published var cancellationSettlingTask: Task<Void, Never>? {
+        didSet { taskCoordinationGeneration &+= 1 }
+    }
+    private var cancellationSettlementGeneration = 0
     var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     /// Tracks how many blocks on the current assistant message have been fully committed
     /// to agentHistory. Used by retry()/resume() to trim partial iteration content.
@@ -1995,6 +2027,179 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// atomic and spans the `await runAgentLoop()` suspension where the second
     /// drainer would otherwise slip in. [T-ios-concurrent-stop-double-request]
     private var isDrainingQueue = false
+    /// Backing state for the externally-readable durability barrier below.
+    @Published private var agentCheckpointPersistenceFailed = false
+    @Published private var cancellationPersistenceOutstandingCount = 0
+    @Published private var cancellationPersistenceBatchFailed = false
+    @Published private(set) var isRecoveringPersistenceFailure = false
+    /// True while a cancellation checkpoint is still being written, or after
+    /// any assistant/tool checkpoint failed durability. Queue drains and Home
+    /// dispatch stop here; completed failures clear only after explicit recovery
+    /// reloads the confirmed ChatStore state.
+    var preserveQueuedPromptsAfterPersistenceFailure: Bool {
+        agentCheckpointPersistenceFailed
+            || cancellationPersistenceOutstandingCount > 0
+            || cancellationPersistenceBatchFailed
+    }
+    /// A completed write failure requires an explicit database reload. Merely
+    /// observing a later successful checkpoint is not enough: the live arrays
+    /// may already have rolled back a different suffix than SQLite contains.
+    var persistenceRecoveryRequired: Bool {
+        agentCheckpointPersistenceFailed || cancellationPersistenceBatchFailed
+    }
+    var cancellationPersistenceInFlight: Bool {
+        cancellationPersistenceOutstandingCount > 0
+    }
+    /// One shared mutation gate for composer sends, queueing, retry/resume,
+    /// history rewrites, and their UI affordances.
+    var conversationMutationBarrierActive: Bool {
+        cancellationSettlingTask != nil
+            || preserveQueuedPromptsAfterPersistenceFailure
+            || isRecoveringPersistenceFailure
+    }
+
+    /// Recover only from ChatStore's confirmed rows. Transient assistant and
+    /// cancellation bubbles are deliberately discarded; unsent queued payloads
+    /// are moved back to the composer so recovery never turns them into history.
+    @discardableResult
+    func recoverFromPersistenceFailure() async -> Bool {
+        guard persistenceRecoveryRequired else { return true }
+        guard !isRecoveringPersistenceFailure else { return false }
+        guard !isProcessing,
+              !isCompacting,
+              compactTask == nil,
+              cancellationSettlingTask == nil else {
+            errorMessage = String(
+                localized: "Please wait for the current response to stop, then reload the saved chat."
+            )
+            return false
+        }
+
+        isRecoveringPersistenceFailure = true
+        var recovered = false
+        defer {
+            isRecoveringPersistenceFailure = false
+            if recovered, pendingSyncReloadOnIdle {
+                pendingSyncReloadOnIdle = false
+                Task { @MainActor [weak self] in
+                    await self?.reloadMessagesFromDB(
+                        reason: "persistenceRecoveryDeferredSync"
+                    )
+                }
+            }
+        }
+
+        // The persistence error can publish before the agent task's epilogue
+        // has finished. Await the captured task; `isProcessing == false` is a
+        // responsive UI state, not proof that no code is still mutating arrays.
+        let settlingTurnTask = currentTask
+        let settlingCompactTask = compactTask
+        if let settlingCompactTask { await settlingCompactTask.value }
+        if let settlingTurnTask { await settlingTurnTask.value }
+        if let cancellationPersistenceTask {
+            await cancellationPersistenceTask.value
+        }
+        guard !isProcessing,
+              !isCompacting,
+              compactTask == nil,
+              cancellationPersistenceOutstandingCount == 0,
+              cancellationSettlingTask == nil else {
+            errorMessage = String(
+                localized: "The stopped response is still being saved. Please try reloading again."
+            )
+            return false
+        }
+        guard let recoverySessionID = sessionId else {
+            errorMessage = String(localized: "The saved chat is unavailable. Please try again.")
+            return false
+        }
+
+        do {
+            _ = try await ChatStore.shared.confirmedMessageCountForRecovery(
+                sessionId: recoverySessionID
+            )
+            guard sessionId == recoverySessionID else { return false }
+
+            // Preserve unsent work as a draft, never as an in-memory message.
+            let composerOwnedQueue = promptQueue.filter(\.restoresToComposerOnCancellation)
+            let externalQueue = promptQueue.filter { !$0.restoresToComposerOnCancellation }
+            // Headless context admission either auto-compacts into an
+            // ownership-tagged queue entry or restores the prior prompt
+            // snapshot on rejection. Therefore any pending compact payload
+            // still present here belongs to the visible composer.
+            let draftTexts = composerOwnedQueue.map(\.text)
+                + [pendingSendText].compactMap { $0 }
+            let recoveredDraftText = draftTexts
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n\n")
+            let recoveredDraftAttachments = composerOwnedQueue.flatMap(\.attachments)
+                + pendingSendAttachments
+            let abandonedExternalAttachments = externalQueue.flatMap(\.attachments)
+            if !abandonedExternalAttachments.isEmpty {
+                // Accepted headless payloads are owned by their producer, not
+                // the visible composer. Their caller receives the failed turn
+                // result and may retry explicitly; surfacing them here risks a
+                // duplicate send and cross-surface data leakage.
+                Self.cleanupAttachmentFiles(abandonedExternalAttachments)
+            }
+            if !recoveredDraftText.isEmpty {
+                let existing = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                inputText = existing.isEmpty
+                    ? recoveredDraftText
+                    : existing + "\n\n" + recoveredDraftText
+            }
+            if !recoveredDraftAttachments.isEmpty {
+                attachments.append(contentsOf: recoveredDraftAttachments)
+            }
+
+            promptQueue.removeAll()
+            pendingSendText = nil
+            pendingSendAttachments = []
+            showCompactBeforeSendPrompt = false
+            showContextExhaustedPrompt = false
+            editingMessageIndex = nil
+            postCompactDrainPending = false
+            isTruncatingForRetry = false
+            userDidCancel = false
+            committedBlockCount = 0
+            prevCommittedBlockCount = 0
+            canResume = false
+            cachedLatestMarker = nil
+            lastKnownDbSortOrder = 0
+            lastKnownDbCount = 0
+            lastKnownDbOrderHash = 0
+            toolSnapshots = []
+            agentHistory = []
+            messages = []
+
+            await loadSession()
+            guard sessionId == recoverySessionID else { return false }
+            let confirmedCount = try await ChatStore.shared
+                .confirmedMessageCountForRecovery(sessionId: recoverySessionID)
+            guard confirmedCount == agentHistory.count else {
+                throw ChatStoreWriteError.rejectedMessage(
+                    "confirmed recovery snapshot count mismatch"
+                )
+            }
+
+            // Clear barriers only after the second checked read proves the VM
+            // exactly represents SQLite's confirmed message set.
+            agentCheckpointPersistenceFailed = false
+            cancellationPersistenceBatchFailed = false
+            cancellationPersistenceTask = nil
+            errorMessage = nil
+            transientNotice = String(localized: "Reloaded the last saved version of this chat.")
+            recovered = true
+            return true
+        } catch {
+            errorMessage = String(
+                localized: "The saved chat could not be reloaded. No new messages were sent. Please try again."
+            )
+            logger.error("[Persist] confirmed-state recovery failed: \(error.localizedDescription)")
+            return false
+        }
+    }
     /// [T-compact-queued-drain] True while a post-compact queue drain has been
     /// scheduled (task created) but not finished. Dedup guard so the two
     /// schedulers (compactBefore's success tail + compactAndSend's failure
@@ -2047,6 +2252,65 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     // MARK: - Send Message
 
+    /// Dispatch an external producer's payload without borrowing the visible
+    /// Home composer's draft, attachments, voice-mode bit, or edit target.
+    /// `send()` snapshots the temporary payload synchronously before launching
+    /// its async task, so restoring the user's composer immediately is safe and
+    /// invisible to SwiftUI (there is no actor suspension in this method).
+    @discardableResult
+    func sendExternalPayloadPreservingComposer(
+        text: String,
+        prepareAttachments: () -> Void = {}
+    ) -> Bool {
+        let savedText = inputText
+        let savedAttachments = attachments
+        let savedVoiceUsedInComposition = voiceUsedInComposition
+        let savedEditingMessageIndex = editingMessageIndex
+        let savedSessionSource = sessionSource
+        let savedShowCompactPrompt = showCompactBeforeSendPrompt
+        let savedShowExhaustedPrompt = showContextExhaustedPrompt
+        let savedPendingSendText = pendingSendText
+        let savedPendingSendAttachments = pendingSendAttachments
+        let savedExternalPayloadDispatch = isExternalPayloadDispatch
+
+        inputText = ""
+        attachments = []
+        voiceUsedInComposition = false
+        editingMessageIndex = nil
+
+        prepareAttachments()
+        inputText = text
+        isExternalPayloadDispatch = true
+        send()
+        isExternalPayloadDispatch = savedExternalPayloadDispatch
+
+        let accepted = isProcessing
+            || isCompacting
+            || compactTask != nil
+            || !promptQueue.isEmpty
+        if !accepted, !attachments.isEmpty {
+            // A rejected send never hands these temporary cache files to the
+            // async attachment processor, so this scope owns their cleanup.
+            Self.cleanupAttachmentFiles(attachments)
+        }
+        if !accepted {
+            // A rejected headless dispatch must not strand the visible Home in
+            // a prompt state whose pending payload belongs to the external
+            // caller. Restore the exact pre-dispatch prompt snapshot.
+            showCompactBeforeSendPrompt = savedShowCompactPrompt
+            showContextExhaustedPrompt = savedShowExhaustedPrompt
+            pendingSendText = savedPendingSendText
+            pendingSendAttachments = savedPendingSendAttachments
+        }
+
+        attachments = savedAttachments
+        inputText = savedText
+        editingMessageIndex = savedEditingMessageIndex
+        voiceUsedInComposition = savedVoiceUsedInComposition
+        sessionSource = savedSessionSource
+        return accepted
+    }
+
     func send() {
         // Read-only mode — cannot send messages
         guard remoteDeviceId == nil else { return }
@@ -2059,13 +2323,23 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let pendingAttachments = attachments
+        // External producers temporarily borrow the composer only for the
+        // synchronous snapshot above. Capture ownership before their wrapper
+        // restores the visible draft, so an async INSERT failure never leaks a
+        // headless payload into Home (and a visible send remains recoverable).
+        let restoresToComposerOnPersistenceFailure = !isExternalPayloadDispatch
         #if DEBUG
         logger.info("🔑DRAFT [vm=\(self.vmInstanceId)] send() text=\(text.count)ch attachments=\(pendingAttachments.count) isProcessing=\(self.isProcessing) sessionId=\(self.sessionId ?? "nil") draftId=\(self.draftId ?? "nil") inputText='\(String(self.inputText.prefix(30)))'")
         #else
         logger.info("🔑DRAFT [vm=\(self.vmInstanceId)] send() text=\(text.count)ch attachments=\(pendingAttachments.count) isProcessing=\(self.isProcessing) sessionId=\(self.sessionId ?? "nil") draftId=\(self.draftId ?? "nil")")
         #endif
-        guard !text.isEmpty || !pendingAttachments.isEmpty, !isProcessing else {
-            logger.warning("🔑DRAFT [vm=\(self.vmInstanceId)] send() GUARD FAILED — text.isEmpty=\(text.isEmpty) attachments.isEmpty=\(pendingAttachments.isEmpty) isProcessing=\(self.isProcessing)")
+        guard !text.isEmpty || !pendingAttachments.isEmpty,
+              !isProcessing,
+              !isCompacting,
+              compactTask == nil,
+              !conversationMutationBarrierActive,
+              promptQueue.isEmpty else {
+            logger.warning("🔑DRAFT [vm=\(self.vmInstanceId)] send() GUARD FAILED — text.isEmpty=\(text.isEmpty) attachments.isEmpty=\(pendingAttachments.isEmpty) isProcessing=\(self.isProcessing) isCompacting=\(self.isCompacting) compactTask=\(self.compactTask != nil) cancellationSettling=\(self.cancellationSettlingTask != nil) durabilityBarrier=\(self.preserveQueuedPromptsAfterPersistenceFailure) queued=\(self.promptQueue.count)")
             return
         }
 
@@ -2087,7 +2361,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // send with no voice session records "text". Attachment-only sends say
         // nothing about typing. (text is also written eagerly on switch-to-text
         // in the composer; saveInputModePreference no-ops when unchanged.)
-        if !text.isEmpty {
+        if !text.isEmpty && !isExternalPayloadDispatch {
             SpeechRecognitionManager.saveInputModePreference(voiceUsedInComposition ? "voice" : "text")
         }
 
@@ -2097,7 +2371,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // itself (1h min interval + batch threshold) and the write layer is
         // consent-gated (VoiceCorrectionCollectionConsent, default OFF), so
         // without opt-in this is a cheap early return.
-        if !text.isEmpty {
+        if !text.isEmpty && !isExternalPayloadDispatch {
             Task.detached(priority: .background) {
                 await TypedVocabularyBuilder.shared.buildIfNeeded()
             }
@@ -2111,11 +2385,14 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             case .ok:
                 break
             case .needsCompact:
-                if sessionSource == "shortcut" || autoCompactEnabled {
+                if isExternalPayloadDispatch || sessionSource == "shortcut" || autoCompactEnabled {
                     // Shortcut sessions can't show UI prompts; auto-compact
                     // opt-in [T-chat-auto-compact-opt-in] rides the same
                     // no-prompt path — compact and send without asking.
-                    logger.info("[Context] Near capacity — auto-compacting (\(sessionSource == "shortcut" ? "shortcut session" : "autoCompactEnabled"))")
+                    let reason = isExternalPayloadDispatch
+                        ? "external dispatch"
+                        : (sessionSource == "shortcut" ? "shortcut session" : "autoCompactEnabled")
+                    logger.info("[Context] Near capacity — auto-compacting (\(reason))")
                     pendingSendText = text
                     pendingSendAttachments = pendingAttachments
                     inputText = ""
@@ -2131,9 +2408,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 logger.info("[Context] Near capacity — prompting user to compact before send")
                 return
             case .exhausted:
-                if sessionSource == "shortcut" {
-                    // Shortcut sessions can't show UI — set inline error
-                    logger.info("[Context] Exhausted — shortcut session cannot continue")
+                if isExternalPayloadDispatch || sessionSource == "shortcut" {
+                    // Headless producers cannot answer a UI prompt — set an
+                    // inline error and let the external dispatcher reject.
+                    logger.info("[Context] Exhausted — external dispatch cannot continue")
                     let errMsg = ChatMessage(role: .assistant, content: "", blocks: [])
                     errMsg.error = String(localized: "Context full. Start a new session to continue.")
                     messages.append(errMsg)
@@ -2264,6 +2542,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
             var attachmentMetas: [AttachmentMeta] = []
             var userParts: [AgentContentPart] = []
+            var createdUploadURLs: [URL] = []
 
             // User attachments always take priority over history images — see
             // the same rationale in buildUserMessageParts. Stale history
@@ -2309,9 +2588,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 do {
                     try fm.copyItem(at: attachment.cacheURL, to: destURL)
                 } catch {
+                    try? fm.removeItem(at: destURL)
                     logger.error("📎[SEND-ASYNC]   FAILED to copy \(attachment.cacheURL.lastPathComponent) → \(destURL.path): \(error.localizedDescription)")
                     continue
                 }
+                createdUploadURLs.append(destURL)
                 try? fm.setAttributes([.creationDate: fileDate, .modificationDate: fileDate], ofItemAtPath: destURL.path)
                 let linuxPath = "/var/minis/attachments/uploads/\(safeName)"
                 let meta = AttachmentMeta(path: linuxPath, size: fileSize, modified: fileDate)
@@ -2389,8 +2670,32 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 }
             }
 
-            // Clean up cached attachment files now that data has been copied
-            Self.cleanupAttachmentFiles(pendingAttachments)
+            // Attachment admission is all-or-none. A missing source or copy
+            // failure must not silently downgrade a file-bearing turn into a
+            // text-only (or empty) durable message and then delete every source
+            // cache. Keep visible payloads recoverable in the composer; discard
+            // only headless-owned caches after rejecting the whole turn.
+            guard attachmentMetas.count == pendingAttachments.count else {
+                for uploadURL in createdUploadURLs {
+                    try? fm.removeItem(at: uploadURL)
+                }
+                self.failUserTurnPersistence(
+                    historyIndex: nil,
+                    context: "normal send attachment staging",
+                    chatMessageIDs: [userMsg.id]
+                )
+                if restoresToComposerOnPersistenceFailure {
+                    self.mergeFailedUserPayloadIntoComposer(
+                        text: text,
+                        attachments: pendingAttachments
+                    )
+                } else {
+                    Self.cleanupAttachmentFiles(pendingAttachments)
+                }
+                self.isProcessing = false
+                self.endBackgroundProcessing()
+                return
+            }
 
             // Update ChatMessage with structured attachment metadata for UI display
             await MainActor.run { userMsg.attachments = attachmentMetas }
@@ -2426,9 +2731,53 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             self.agentHistory.append(userMessage)
 
             // Persist user message and write the DB id back into agentHistory so
-            // compact can later resolve boundaries by id.
-            if let persistedId = await self.persistAgentMessage(userMessage), userIdx < self.agentHistory.count {
+            // compact can later resolve boundaries by id. Coke projection
+            // metadata is owner-bound before the actor hop, then committed to
+            // ChatStore's durable outbox in the same transaction as this row.
+            let cokeProjection = CokeAppState.shared.makeChatProjectionRequest(
+                homeSessionID: self.sessionId,
+                text: text,
+                attachmentStorageKeys: attachmentMetas.map(\.path)
+            )
+            guard let persistedId = await self.persistAgentMessage(
+                userMessage,
+                cokeProjection: cokeProjection
+            ) else {
+                // The upload copies are owned by the canonical user row. If its
+                // transaction failed, remove those exact fresh copies so they do
+                // not become unreferenced session files.
+                for uploadURL in createdUploadURLs {
+                    try? fm.removeItem(at: uploadURL)
+                }
+                self.failUserTurnPersistence(
+                    historyIndex: userIdx,
+                    context: "normal send",
+                    chatMessageIDs: [userMsg.id]
+                )
+                if restoresToComposerOnPersistenceFailure {
+                    self.mergeFailedUserPayloadIntoComposer(
+                        text: text,
+                        attachments: pendingAttachments
+                    )
+                } else {
+                    // The external caller owns no visible composer state. Its
+                    // captured cache files have no remaining consumer.
+                    Self.cleanupAttachmentFiles(pendingAttachments)
+                }
+                self.isProcessing = false
+                self.endBackgroundProcessing()
+                return
+            }
+            // Keep captured cache files alive until the confirmed INSERT owns
+            // the copied uploads. A failed visible send restores these sources
+            // to the composer instead of silently losing the payload.
+            Self.cleanupAttachmentFiles(pendingAttachments)
+            if userIdx < self.agentHistory.count {
                 self.agentHistory[userIdx].dbMessageId = persistedId
+                // Downstream cross-database work is best-effort now and
+                // recoverable on launch. A crash after this point leaves the
+                // outbox row intact; a replay uses persistedId idempotently.
+                CokeAppState.shared.scheduleChatProjectionOutboxDrain()
             }
 
             // Wait for kernel to finish booting
@@ -2537,6 +2886,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// keeping all previously completed tool blocks and conversation history).
     func retry() {
         guard !isProcessing else { return }
+        guard !conversationMutationBarrierActive else {
+            logger.info("[Persist] retry deferred — settlement/durability barrier is active")
+            return
+        }
         guard let lastMsg = messages.last, lastMsg.role == .assistant else { return }
 
         autoRetryAttempt = 0
@@ -2690,6 +3043,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// into agentHistory so the model knows to pick up where it left off.
     func resume() {
         guard !isProcessing, canResume else { return }
+        guard !conversationMutationBarrierActive else {
+            logger.warning("[Persist] resume rejected — settlement/durability barrier is active")
+            return
+        }
         guard let lastMsg = messages.last, lastMsg.role == .assistant else { return }
 
         canResume = false
@@ -2715,23 +3072,6 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
         }
 
-        // Inject a "Continue" user message only when history ends with assistant
-        // (Case 2a: text streaming cancel). For Case 1 (tool cancel), history already
-        // ends with tool_result (user role) and is valid for the next API call.
-        if agentHistory.last?.role == .assistant {
-            let continueMsg = AgentMessage(role: .user, parts: [
-                .text("<system-reminder>The user stopped the previous response but now wants to continue. Pick up exactly where you left off.</system-reminder>")
-            ])
-            let continueIdx = agentHistory.count
-            agentHistory.append(continueMsg)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let pid = await self.persistAgentMessage(continueMsg), continueIdx < self.agentHistory.count {
-                    self.agentHistory[continueIdx].dbMessageId = pid
-                }
-            }
-        }
-
         let existingMsgIdx = messages.count - 1
         let existingBlockCount = lastMsg.blocks.count
         errorMessage = nil
@@ -2742,6 +3082,66 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
         currentTask = Task { [weak self] in
             guard let self else { return }
+
+            guard !Task.isCancelled else {
+                self.handleUserCancelledCleanup()
+                return
+            }
+
+            // Inject a "Continue" user checkpoint only when history ends with
+            // assistant (Case 2a: text streaming cancel). For Case 1 (tool
+            // cancel), history already ends with tool_result and is valid for
+            // the next API call. This write must finish before inference: a
+            // fire-and-forget INSERT could otherwise lose the resume boundary
+            // while a later assistant/tool checkpoint still committed.
+            if self.agentHistory.last?.role == .assistant {
+                let continueMsg = AgentMessage(role: .user, parts: [
+                    .text("<system-reminder>The user stopped the previous response but now wants to continue. Pick up exactly where you left off.</system-reminder>")
+                ])
+                let continueIdx = self.agentHistory.count
+                self.agentHistory.append(continueMsg)
+                guard let persistedID = await self.persistAgentMessage(continueMsg) else {
+                    self.failUserTurnPersistence(
+                        historyIndex: continueIdx,
+                        context: "resume continuation"
+                    )
+                    // Treat a failed protocol checkpoint like any other
+                    // uncertain conversation suffix. Only an explicit reload
+                    // from confirmed rows may clear this barrier.
+                    self.agentCheckpointPersistenceFailed = true
+                    self.canResume = false
+                    self.isProcessing = false
+                    self.endBackgroundProcessing()
+                    return
+                }
+                guard continueIdx < self.agentHistory.count,
+                      self.agentHistory[continueIdx].role == .user,
+                      self.agentHistory[continueIdx].dbMessageId == nil else {
+                    // The row committed but MainActor reentrancy reshaped the
+                    // live suffix before its id could be assigned. Do not guess
+                    // which entry owns it; recover from SQLite instead.
+                    self.errorMessage = String(
+                        localized: "The chat continuation was saved, but the live chat could not be reconciled. Reload the saved chat before continuing."
+                    )
+                    self.agentCheckpointPersistenceFailed = true
+                    self.canResume = false
+                    self.isProcessing = false
+                    if let sid = self.sessionId {
+                        NotificationCenter.default.post(
+                            name: .chatSessionPersistenceDidFail,
+                            object: sid
+                        )
+                    }
+                    self.endBackgroundProcessing()
+                    return
+                }
+                self.agentHistory[continueIdx].dbMessageId = persistedID
+            }
+
+            guard !Task.isCancelled else {
+                self.handleUserCancelledCleanup()
+                return
+            }
 
             while self.kernelStatus == .booting {
                 try? await Task.sleep(nanoseconds: 100_000_000)
@@ -2858,6 +3258,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     func retryFromMessage(_ messageId: UUID, replacementAttachments: [InputAttachment]? = nil) {
         guard !isProcessing else { return }
+        guard !conversationMutationBarrierActive else { return }
         // [T-ios-retry-usermsg-vanish] Guard the whole truncation window so a
         // deferred iCloud-sync reload can't rebuild `messages` from a
         // mid-truncation DB snapshot and drop the retried user message. Cleared
@@ -2870,6 +3271,47 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
               messages[idx].role == .user else {
             isTruncatingForRetry = false
             return
+        }
+
+        // Replacement files must all reach the session uploads directory
+        // before this destructive retry mutates UI/history. processAttachments
+        // is intentionally best-effort for legacy callers, so compare its
+        // durable metadata count explicitly and reject a partial batch. Keep
+        // source caches intact on rejection so the external caller can clean or
+        // retry them after observing that vm.isProcessing never became true.
+        var stagedReplacement: (
+            parts: [AgentContentPart],
+            metas: [AttachmentMeta],
+            sources: [InputAttachment]
+        )?
+        if let newAttachments = replacementAttachments, !newAttachments.isEmpty {
+            let uploadsDir = Self.minisUploadsDir(for: sessionId ?? "draft")
+            let fm = FileManager.default
+            try? fm.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
+            let nowStr = ISO8601DateFormatter().string(from: Date())
+            let processed = processAttachments(
+                newAttachments,
+                uploadsDir: uploadsDir,
+                nowStr: nowStr
+            )
+            guard processed.metas.count == newAttachments.count else {
+                for meta in processed.metas {
+                    let uploadURL = uploadsDir.appendingPathComponent(
+                        URL(fileURLWithPath: meta.path).lastPathComponent
+                    )
+                    try? fm.removeItem(at: uploadURL)
+                }
+                errorMessage = String(
+                    localized: "The replacement attachments could not be prepared. Nothing was retried."
+                )
+                isTruncatingForRetry = false
+                return
+            }
+            stagedReplacement = (
+                parts: processed.parts,
+                metas: processed.metas,
+                sources: newAttachments
+            )
         }
 
         // Remove everything AFTER the selected user message (keep the user message itself)
@@ -2913,14 +3355,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             agentHistory.removeSubrange((keepUpTo + 1)...)
         }
 
-        // Replace attachments in the last user message of agentHistory if new ones are provided
-        if let newAttachments = replacementAttachments, !newAttachments.isEmpty {
-            let uploadsDir = Self.minisUploadsDir(for: sessionId ?? "draft")
-            let fm = FileManager.default
-            try? fm.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
-            let nowStr = ISO8601DateFormatter().string(from: Date())
-            let (newParts, newMetas) = processAttachments(newAttachments, uploadsDir: uploadsDir, nowStr: nowStr)
-            Self.cleanupAttachmentFiles(newAttachments)
+        // Replace attachments in the last user message of agentHistory only
+        // after the complete batch was staged and this retry took ownership.
+        if let stagedReplacement {
+            Self.cleanupAttachmentFiles(stagedReplacement.sources)
 
             // Replace parts in the last user agentHistory entry:
             // keep only .text parts that are NOT <user-attached-files>, then append new parts
@@ -2931,12 +3369,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     if case .imageData = part { return false }
                     return true
                 }
-                lastEntry.parts = filteredParts + newParts
+                lastEntry.parts = filteredParts + stagedReplacement.parts
                 agentHistory[keepUpTo] = lastEntry
             }
 
             // Update the ChatMessage's attachments for display
-            messages[idx].attachments = newMetas
+            messages[idx].attachments = stagedReplacement.metas
         }
 
         // Trim persisted messages to match.
@@ -3145,6 +3583,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// retryFromMessage(precedingUser) and skip the sub-message rewrite.
     func retryFromToolBlock(blockId: UUID) {
         guard !isProcessing else { return }
+        guard !conversationMutationBarrierActive else { return }
 
         // Locate the assistant UI message + the target block's index within it.
         guard let asstMsgIdx = messages.firstIndex(where: { m in
@@ -3372,6 +3811,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// and re-run the agent loop with the edited content.
     func editMessage(_ messageId: UUID) {
         guard !isProcessing else { return }
+        guard !conversationMutationBarrierActive else { return }
         guard let idx = messages.firstIndex(where: { $0.id == messageId }),
               messages[idx].role == .user else { return }
 
@@ -3471,8 +3911,30 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             NotificationCenter.default.removeObserver(obs)
             foregroundObserver = nil
         }
+        let cancelledTurnTask = currentTask
+        let cancelledCompactTask = compactTask
+        let priorCancellationSettlingTask = cancellationSettlingTask
         userDidCancel = true
-        currentTask?.cancel()
+        cancelledTurnTask?.cancel()
+        cancelledCompactTask?.cancel()
+        cancellationSettlementGeneration &+= 1
+        let settlementGeneration = cancellationSettlementGeneration
+        cancellationSettlingTask = Task { @MainActor [weak self] in
+            // A second Stop can replace this handle while the previous Stop is
+            // still unwinding. Keep settlement transitive so the newest handle
+            // represents every superseded turn, cleanup, and persistence job.
+            if let priorCancellationSettlingTask {
+                await priorCancellationSettlingTask.value
+            }
+            if let cancelledCompactTask { await cancelledCompactTask.value }
+            if let cancelledTurnTask { await cancelledTurnTask.value }
+            guard let self else { return }
+            if let cancellationPersistenceTask = self.cancellationPersistenceTask {
+                await cancellationPersistenceTask.value
+            }
+            guard self.cancellationSettlementGeneration == settlementGeneration else { return }
+            self.cancellationSettlingTask = nil
+        }
         currentTask = nil
         autoRetryAttempt = 0
         autoRetryCountdown = 0
@@ -3494,9 +3956,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             for queued in promptQueue {
                 messages.removeAll { $0.queuedPromptId == queued.id }
             }
-            if let last = promptQueue.last {
+            if let last = promptQueue.last(where: \.restoresToComposerOnCancellation) {
                 inputText = last.text
                 attachments = last.attachments
+            }
+            let abandonedExternalAttachments = promptQueue
+                .filter { !$0.restoresToComposerOnCancellation }
+                .flatMap(\.attachments)
+            if !abandonedExternalAttachments.isEmpty {
+                Self.cleanupAttachmentFiles(abandonedExternalAttachments)
             }
             promptQueue.removeAll()
         }
@@ -3507,20 +3975,41 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // loop) but the queue should keep draining.
         if !promptQueue.isEmpty && !isCompacting {
             logger.info("⏹️ cancel() — \(promptQueue.count) queued prompt(s) remain, restarting drain")
-            resumeQueueAfterCancel()
+            resumeQueueAfterCancel(after: cancellationSettlingTask)
         }
     }
 
     /// Resume queue processing after the user stopped the current task.
     /// Spawns a fresh Task (not cancelled) so the drain loop can call runAgentLoop().
-    private func resumeQueueAfterCancel() {
-        // Small delay to let the cancelled task's error handler finish cleanup.
+    private func resumeQueueAfterCancel(
+        after priorCancellationSettlingTask: Task<Void, Never>?
+    ) {
         currentTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Wait briefly for the previous task to complete cleanup
-            try? await Task.sleep(nanoseconds: 200_000_000) // 200ms
+            // The queue handoff must not race the cancelled turn's cleanup.
+            // Await the exact settlement captured by cancel(), rather than a
+            // timing heuristic; a subsequent Stop cancels this task and chains
+            // that same settlement into its replacement handle.
+            if let priorCancellationSettlingTask {
+                await priorCancellationSettlingTask.value
+            }
+            guard !Task.isCancelled else {
+                logger.info("📨[DRAIN] queue-resume cancelled while awaiting prior settlement")
+                return
+            }
             self.handleUserCancelledCleanup()
+            if let cancellationPersistenceTask = self.cancellationPersistenceTask {
+                await cancellationPersistenceTask.value
+            }
+            guard !Task.isCancelled else {
+                logger.info("📨[DRAIN] queue-resume cancelled before queue drain")
+                return
+            }
             self.userDidCancel = false
+            guard !self.preserveQueuedPromptsAfterPersistenceFailure else {
+                logger.error("📨[DRAIN] Cancellation checkpoint was not durable — preserving \(self.promptQueue.count) queued prompt(s)")
+                return
+            }
             // [T-stop-with-queue-render-desync] handleUserCancelledCleanup (run
             // here or by the cancelled task's own catch) set canResume=true —
             // correct for a plain Stop, but this drain immediately continues the
@@ -3580,7 +4069,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// arrivals (below) doesn't trip the reentrancy guard — that guard only
     /// gates cross-Task duplicate entry, which all goes through the wrapper.
     private func drainQueuedPromptsInner() async {
-        while !self.userDidCancel && !self.promptQueue.isEmpty {
+        while !self.userDidCancel
+                && !self.preserveQueuedPromptsAfterPersistenceFailure
+                && !self.promptQueue.isEmpty {
             // If the Task itself is cancelled (e.g. user tapped stop), don't
             // consume queue items — resumeQueueAfterCancel() handles them
             // in a fresh Task.
@@ -3593,6 +4084,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             logger.info("📨[DRAIN] Draining \(queued.count) queued prompt(s)")
 
             let queuedIds = Set(queued.map(\.id))
+            let queuedMessageIDs = Set(self.messages.compactMap { message in
+                guard let queuedPromptID = message.queuedPromptId,
+                      queuedIds.contains(queuedPromptID) else { return nil }
+                return message.id
+            })
             for msg in self.messages where msg.isQueued {
                 if let pid = msg.queuedPromptId, queuedIds.contains(pid) {
                     msg.isQueued = false
@@ -3608,11 +4104,24 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             try? FileManager.default.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
 
             var combinedParts: [AgentContentPart] = []
+            var cokeAttachmentStorageKeys: [String] = []
+            var createdUploadURLs: [URL] = []
+            var attachmentStagingFailed = false
             for prompt in queued {
                 if !prompt.attachments.isEmpty {
                     let (attParts, attMetas) = self.processAttachments(prompt.attachments, uploadsDir: uploadsDir, nowStr: nowStr)
                     combinedParts.append(contentsOf: attParts)
-                    Self.cleanupAttachmentFiles(prompt.attachments)
+                    cokeAttachmentStorageKeys.append(contentsOf: attMetas.map(\.path))
+                    createdUploadURLs.append(contentsOf: attMetas.map {
+                        uploadsDir.appendingPathComponent(
+                            URL(fileURLWithPath: $0.path).lastPathComponent
+                        )
+                    })
+                    guard attMetas.count == prompt.attachments.count else {
+                        logger.error("📨[DRAIN] Attachment staging was partial for queued prompt \(prompt.id); rejecting the whole batch")
+                        attachmentStagingFailed = true
+                        break
+                    }
                     if let chatMsg = self.messages.first(where: { $0.queuedPromptId == prompt.id }) {
                         chatMsg.attachments = attMetas
                         chatMsg.inputAttachments = []
@@ -3623,15 +4132,54 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 }
             }
 
+            guard !attachmentStagingFailed, !combinedParts.isEmpty else {
+                self.failQueuedUserTurnPersistence(
+                    queued,
+                    createdUploadURLs: createdUploadURLs,
+                    historyIndex: nil,
+                    context: attachmentStagingFailed
+                        ? "queued drain attachment staging"
+                        : "queued drain content build",
+                    chatMessageIDs: queuedMessageIDs
+                )
+                return
+            }
+
             let queueAgentMsg = AgentMessage(role: .user, parts: combinedParts)
             let qIdx = self.agentHistory.count
             self.agentHistory.append(queueAgentMsg)
-            if let pid = await self.persistAgentMessage(queueAgentMsg), qIdx < self.agentHistory.count {
+            let cokeProjection = CokeAppState.shared.makeChatProjectionRequest(
+                homeSessionID: self.sessionId,
+                text: queued.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n"),
+                attachmentStorageKeys: cokeAttachmentStorageKeys
+            )
+            guard let pid = await self.persistAgentMessage(
+                queueAgentMsg,
+                cokeProjection: cokeProjection
+            ) else {
+                self.failQueuedUserTurnPersistence(
+                    queued,
+                    createdUploadURLs: createdUploadURLs,
+                    historyIndex: qIdx,
+                    context: "queued drain",
+                    chatMessageIDs: queuedMessageIDs
+                )
+                return
+            }
+            // The canonical row now owns the copied uploads. Only at this
+            // confirmed boundary may the queue's source cache files be deleted.
+            Self.cleanupAttachmentFiles(queued.flatMap(\.attachments))
+            if qIdx < self.agentHistory.count {
                 self.agentHistory[qIdx].dbMessageId = pid
+                CokeAppState.shared.scheduleChatProjectionOutboxDrain()
             }
 
             do {
                 try await self.runAgentLoop()
+                if self.preserveQueuedPromptsAfterPersistenceFailure {
+                    logger.warning("📨[DRAIN] Agent checkpoint was not persisted — preserving \(self.promptQueue.count) queued prompt(s)")
+                    return
+                }
             } catch is CancellationError {
                 logger.info("Agent loop (queued-drain) cancelled")
                 self.handleUserCancelledCleanup()
@@ -3684,12 +4232,192 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
         // Yield once to let any last-moment enqueuePrompt() calls execute
         await Task.yield()
-        if !Task.isCancelled && !self.userDidCancel && !self.promptQueue.isEmpty {
+        if !Task.isCancelled
+                && !self.userDidCancel
+                && !self.preserveQueuedPromptsAfterPersistenceFailure
+                && !self.promptQueue.isEmpty {
             logger.info("📨[DRAIN] Late arrivals after yield: \(self.promptQueue.count)")
             // Recurse on the INNER worker (we already hold the reentrancy guard)
             // so late-arrival handling isn't skipped by our own guard.
             await drainQueuedPromptsInner()
         }
+    }
+
+    private func failUserTurnPersistence(
+        historyIndex: Int?,
+        context: String,
+        chatMessageIDs: Set<UUID> = []
+    ) {
+        // `await persistAgentMessage` permits main-actor reentrancy. Remove only
+        // the exact tail slot we just appended while it is still an unpersisted
+        // user row; if anything reshaped history during the await, fail closed
+        // without guessing which entry is ours.
+        let canRollbackTail = historyIndex.map { index in
+            index >= 0
+                && index < agentHistory.count
+                && index == agentHistory.count - 1
+                && agentHistory[index].role == .user
+                && agentHistory[index].dbMessageId == nil
+        } ?? false
+        if canRollbackTail {
+            agentHistory.removeLast()
+        }
+        if !chatMessageIDs.isEmpty {
+            messages.removeAll { message in
+                message.role == .user && chatMessageIDs.contains(message.id)
+            }
+        }
+
+        errorMessage = String(localized: "Your message could not be saved. Please try again.")
+        if let sid = sessionId {
+            NotificationCenter.default.post(name: .chatSessionPersistenceDidFail, object: sid)
+        }
+        logger.error("[Persist] user turn failed closed context=\(context) historyIndex=\(historyIndex.map(String.init) ?? "none") rolledBackTail=\(canRollbackTail) rolledBackUI=\(chatMessageIDs.count)")
+    }
+
+    /// Put a failed visible send back into the composer without erasing work
+    /// typed while its database INSERT was in flight. Failed payload comes
+    /// first to preserve turn order; exact attachment IDs are de-duplicated so
+    /// a concurrently restored chip is not shown twice.
+    private func mergeFailedUserPayloadIntoComposer(
+        text failedText: String,
+        attachments failedAttachments: [InputAttachment]
+    ) {
+        if !failedText.isEmpty {
+            if inputText.isEmpty {
+                inputText = failedText
+            } else if inputText != failedText {
+                inputText = failedText + "\n\n" + inputText
+            }
+        }
+
+        var existingAttachmentIDs = Set(attachments.map(\.id))
+        let missingAttachments = failedAttachments.filter {
+            existingAttachmentIDs.insert($0.id).inserted
+        }
+        if !missingAttachments.isEmpty {
+            attachments.insert(contentsOf: missingAttachments, at: 0)
+        }
+        logger.info("[Persist] restored failed visible send to composer text=\(failedText.count)ch attachments=\(missingAttachments.count)")
+    }
+
+    /// Roll back a consumed queue batch whose canonical user row did not
+    /// commit. UI-owned payloads return to the composer; headless payloads are
+    /// discarded without crossing into visible draft state. Fresh upload
+    /// copies are removed because no durable row owns them.
+    private func failQueuedUserTurnPersistence(
+        _ queued: [QueuedPrompt],
+        createdUploadURLs: [URL],
+        historyIndex: Int?,
+        context: String,
+        chatMessageIDs: Set<UUID>
+    ) {
+        // Prompts may arrive while the confirmed write is suspended on the
+        // ChatStore actor. The current worker is about to stop, so leaving
+        // those later prompts queued would strand them behind isProcessing=false.
+        // Resolve the whole ownership set in one failure handoff.
+        let laterQueued = promptQueue
+        promptQueue.removeAll()
+        let allQueued = queued + laterQueued
+        let laterQueuedIDs = Set(laterQueued.map(\.id))
+        let laterChatMessageIDs = Set(messages.compactMap { message in
+            guard let queuedPromptID = message.queuedPromptId,
+                  laterQueuedIDs.contains(queuedPromptID) else { return nil }
+            return message.id
+        })
+
+        let fileManager = FileManager.default
+        for uploadURL in createdUploadURLs {
+            try? fileManager.removeItem(at: uploadURL)
+        }
+
+        failUserTurnPersistence(
+            historyIndex: historyIndex,
+            context: context,
+            chatMessageIDs: chatMessageIDs.union(laterChatMessageIDs)
+        )
+
+        let composerOwned = allQueued.filter(\.restoresToComposerOnCancellation)
+        let composerText = composerOwned
+            .map(\.text)
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        let composerAttachments = composerOwned.flatMap(\.attachments)
+        mergeFailedUserPayloadIntoComposer(
+            text: composerText,
+            attachments: composerAttachments
+        )
+
+        // A shared source path is still owned by the restored composer even if
+        // a malformed batch referenced it from a headless prompt too.
+        let retainedCachePaths = Set(
+            composerAttachments.map { $0.cacheURL.standardizedFileURL.path }
+        )
+        let abandonedExternalAttachments = allQueued
+            .filter { !$0.restoresToComposerOnCancellation }
+            .flatMap(\.attachments)
+            .filter { !retainedCachePaths.contains($0.cacheURL.standardizedFileURL.path) }
+        if !abandonedExternalAttachments.isEmpty {
+            Self.cleanupAttachmentFiles(abandonedExternalAttachments)
+        }
+        logger.error("[Persist] restored failed queued batch context=\(context) uiOwned=\(composerOwned.count) externalOwned=\(allQueued.count - composerOwned.count) laterArrivals=\(laterQueued.count) removedUploads=\(createdUploadURLs.count)")
+    }
+
+    /// Stop an agent checkpoint that could not be committed. Protocol-linked
+    /// assistant/tool-result entries are removed from the in-memory request
+    /// history only when they are still the exact unpersisted suffix; the UI
+    /// remains visible with an error so the user can intentionally retry.
+    private func failAssistantCheckpointPersistence(
+        msgIdx: Int,
+        context: String,
+        rollbackHistoryIndices: [Int]
+    ) {
+        let indices = rollbackHistoryIndices.sorted()
+        let expectedSuffix = indices.isEmpty
+            ? []
+            : Array((agentHistory.count - indices.count)..<agentHistory.count)
+        let canRollbackSuffix = indices == expectedSuffix
+            && indices.allSatisfy { index in
+                index >= 0
+                    && index < agentHistory.count
+                    && agentHistory[index].dbMessageId == nil
+            }
+        if canRollbackSuffix {
+            agentHistory.removeLast(indices.count)
+        }
+
+        let persistenceError = String(
+            localized: "The response could not be saved. Please try again."
+        )
+        if msgIdx >= 0, msgIdx < messages.count {
+            messages[msgIdx].error = persistenceError
+        }
+        errorMessage = persistenceError
+        canResume = false
+        agentCheckpointPersistenceFailed = true
+        if let sid = sessionId {
+            NotificationCenter.default.post(
+                name: .chatSessionPersistenceDidFail,
+                object: sid
+            )
+        }
+        logger.error("[Persist] assistant checkpoint failed closed context=\(context) rolledBackSuffix=\(canRollbackSuffix) count=\(indices.count)")
+    }
+
+    private func markAgentCheckpointPersistenceSucceeded() {
+        // Once any checkpoint failed, only recoverFromPersistenceFailure()
+        // may clear the barrier after rebuilding from confirmed SQLite rows.
+        // A later success can belong to a different already-in-flight suffix
+        // and therefore cannot prove the live arrays are durable.
+        if agentCheckpointPersistenceFailed || cancellationPersistenceBatchFailed {
+            logger.warning("[Persist] later checkpoint succeeded while recovery is required; barrier remains raised")
+        }
+    }
+
+    private enum QueuedPromptInjectionResult {
+        case none
+        case injected
+        case persistenceFailed
     }
 
     /// [T-ios-queued-message-continues-prev-turn] Drain any prompts the user
@@ -3700,20 +4428,26 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// reply), so the queued prompt never gets folded into a mid-loop tool_result
     /// (which made the model treat it as in-loop context for the previous turn).
     ///
-    /// Returns true if a prompt was injected (caller should `continue` the loop
-    /// instead of breaking). `msgIdx` / `committedBlockCount` are advanced to the
-    /// new assistant message. The caller must have already persisted the just-
-    /// finished assistant reply before calling this.
+    /// Returns whether no prompt was available, a prompt was injected, or its
+    /// canonical user row failed to persist. Callers must stop the agent loop for
+    /// `.persistenceFailed`; inference must never run from an in-memory-only user
+    /// turn. `msgIdx` / `committedBlockCount` are advanced only on `.injected`.
+    /// The caller must have already persisted the just-finished assistant reply.
     private func injectQueuedPromptsAsNewTurn(
         msgIdx: inout Int,
         committedBlockCount: inout Int,
         turnUsage: TokenUsage
-    ) async -> Bool {
-        guard !promptQueue.isEmpty else { return false }
+    ) async -> QueuedPromptInjectionResult {
+        guard !promptQueue.isEmpty else { return .none }
         let queued = promptQueue
         promptQueue.removeAll()
         // Mark corresponding chat messages as no longer queued (remove dashed border + X)
         let queuedIds = Set(queued.map(\.id))
+        let queuedMessageIDs = Set(messages.compactMap { message in
+            guard let queuedPromptID = message.queuedPromptId,
+                  queuedIds.contains(queuedPromptID) else { return nil }
+            return message.id
+        })
         for msg in messages where msg.isQueued {
             if let pid = msg.queuedPromptId, queuedIds.contains(pid) {
                 msg.isQueued = false
@@ -3729,11 +4463,24 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         try? FileManager.default.createDirectory(at: qUploadsDir, withIntermediateDirectories: true)
 
         var qCombinedParts: [AgentContentPart] = []
+        var cokeAttachmentStorageKeys: [String] = []
+        var createdUploadURLs: [URL] = []
+        var attachmentStagingFailed = false
         for prompt in queued {
             if !prompt.attachments.isEmpty {
                 let (attParts, attMetas) = processAttachments(prompt.attachments, uploadsDir: qUploadsDir, nowStr: qNowStr)
                 qCombinedParts.append(contentsOf: attParts)
-                Self.cleanupAttachmentFiles(prompt.attachments)
+                cokeAttachmentStorageKeys.append(contentsOf: attMetas.map(\.path))
+                createdUploadURLs.append(contentsOf: attMetas.map {
+                    qUploadsDir.appendingPathComponent(
+                        URL(fileURLWithPath: $0.path).lastPathComponent
+                    )
+                })
+                guard attMetas.count == prompt.attachments.count else {
+                    logger.error("injectQueuedPromptsAsNewTurn: attachment staging was partial for queued prompt \(prompt.id); rejecting the whole batch")
+                    attachmentStagingFailed = true
+                    break
+                }
                 // Update the corresponding ChatMessage so attachment thumbnails appear in the UI
                 if let chatMsg = messages.first(where: { $0.queuedPromptId == prompt.id }) {
                     chatMsg.attachments = attMetas
@@ -3745,11 +4492,21 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
         }
 
-        // Guard: if every queued prompt was empty (no text, no attachments) the
-        // combined parts are empty — an empty user message is a 400. Skip.
-        guard !qCombinedParts.isEmpty else {
-            logger.warning("injectQueuedPromptsAsNewTurn: \(queued.count) queued prompt(s) produced no content, skipping")
-            return false
+        // Guard: if every queued prompt produced no durable content, an empty
+        // user message would be a 400. Restore ownership instead of silently
+        // consuming the batch.
+        guard !attachmentStagingFailed, !qCombinedParts.isEmpty else {
+            logger.warning("injectQueuedPromptsAsNewTurn: \(queued.count) queued prompt(s) failed attachment/content staging, restoring")
+            failQueuedUserTurnPersistence(
+                queued,
+                createdUploadURLs: createdUploadURLs,
+                historyIndex: nil,
+                context: attachmentStagingFailed
+                    ? "in-loop queued attachment staging"
+                    : "in-loop queued content build",
+                chatMessageIDs: queuedMessageIDs
+            )
+            return .persistenceFailed
         }
 
         // [T-ios-queued-message-interrupt-on-toolclose] When we interrupt mid-tool-
@@ -3762,24 +4519,96 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // so the sequence is …user(tool_result) → assistant(interrupted) →
         // user(queued) → assistant(responds). Only needed when the tail is .user;
         // in the no-tool finish-branch the tail is already an assistant reply.
+        let bridgeMessage: AgentMessage?
         if agentHistory.last?.role == .user {
             // Text MUST stay byte-identical to RawMessage.internalBridgeText —
             // that constant is how the session-reload path recognizes this row
             // as internal and keeps it out of the visible chat.
             // [T-bridge-message-ui-leak]
-            let bridge = AgentMessage(role: .assistant, parts: [.text(RawMessage.internalBridgeText)])
-            let bridgeIdx = agentHistory.count
-            agentHistory.append(bridge)
-            if let pid = await persistAgentMessage(bridge, snapshots: [:]), bridgeIdx < agentHistory.count {
-                agentHistory[bridgeIdx].dbMessageId = pid
-            }
+            bridgeMessage = AgentMessage(
+                role: .assistant,
+                parts: [.text(RawMessage.internalBridgeText)]
+            )
+        } else {
+            bridgeMessage = nil
         }
 
         let queueMsg = AgentMessage(role: .user, parts: qCombinedParts)
-        let queueIdx = agentHistory.count
-        agentHistory.append(queueMsg)
-        if let pid = await persistAgentMessage(queueMsg, snapshots: [:]), queueIdx < agentHistory.count {
-            agentHistory[queueIdx].dbMessageId = pid
+        let cokeProjection = CokeAppState.shared.makeChatProjectionRequest(
+            homeSessionID: sessionId,
+            text: queued.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n"),
+            attachmentStorageKeys: cokeAttachmentStorageKeys
+        )
+
+        // Build both rows before mutating agentHistory, then commit the bridge,
+        // queued user, and (when Home) the user's Coke outbox row in ONE SQLite
+        // transaction. Neither the reload path nor the current inference loop
+        // can ever observe just one side of the role-separating pair.
+        var rawBatch: [RawMessage] = []
+        if let bridgeMessage {
+            guard let bridgeRaw = await buildRawMessage(bridgeMessage, snapshots: [:]) else {
+                agentCheckpointPersistenceFailed = true
+                failQueuedUserTurnPersistence(
+                    queued,
+                    createdUploadURLs: createdUploadURLs,
+                    historyIndex: nil,
+                    context: "in-loop queued bridge build",
+                    chatMessageIDs: queuedMessageIDs
+                )
+                return .persistenceFailed
+            }
+            rawBatch.append(bridgeRaw)
+        }
+        guard let queuedRaw = await buildRawMessage(queueMsg, snapshots: [:]) else {
+            agentCheckpointPersistenceFailed = true
+            failQueuedUserTurnPersistence(
+                queued,
+                createdUploadURLs: createdUploadURLs,
+                historyIndex: nil,
+                context: "in-loop queued user build",
+                chatMessageIDs: queuedMessageIDs
+            )
+            return .persistenceFailed
+        }
+        rawBatch.append(queuedRaw)
+
+        let persistedIDs: [String]
+        do {
+            persistedIDs = try await ChatStore.shared.appendMessagesConfirmed(
+                rawBatch,
+                cokeProjectionForLastMessage: cokeProjection
+            )
+        } catch {
+            agentCheckpointPersistenceFailed = true
+            failQueuedUserTurnPersistence(
+                queued,
+                createdUploadURLs: createdUploadURLs,
+                historyIndex: nil,
+                context: "in-loop queued atomic batch",
+                chatMessageIDs: queuedMessageIDs
+            )
+            logger.error("[Persist] queued bridge/user batch failed closed: \(error.localizedDescription)")
+            return .persistenceFailed
+        }
+
+        // The atomic batch now owns every copied upload. Retire the queue's
+        // cache sources only after that confirmed commit.
+        Self.cleanupAttachmentFiles(queued.flatMap(\.attachments))
+
+        var persistedIDIndex = 0
+        if var bridgeMessage {
+            bridgeMessage.dbMessageId = persistedIDs[persistedIDIndex]
+            persistedIDIndex += 1
+            agentHistory.append(bridgeMessage)
+        }
+        var persistedQueueMsg = queueMsg
+        persistedQueueMsg.dbMessageId = persistedIDs[persistedIDIndex]
+        agentHistory.append(persistedQueueMsg)
+        lastKnownDbSortOrder += persistedIDs.count
+        lastKnownDbCount += persistedIDs.count
+        markAgentCheckpointPersistenceSucceeded()
+        if cokeProjection != nil {
+            CokeAppState.shared.scheduleChatProjectionOutboxDrain()
         }
         // Cache markdown on the completed assistant message before starting a new one
         if msgIdx < messages.count {
@@ -3800,7 +4629,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         self.committedBlockCount = 0
         scrollToBottomSignal.send()
         logger.info("Injected \(queued.count) queued prompt(s) as new turn after tool loop, new msgIdx=\(msgIdx)")
-        return true
+        return .injected
     }
 
     /// Handle post-cancellation cleanup on the assistant message.
@@ -3944,6 +4773,70 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }
 
+    /// Cancellation cleanup is synchronous, but its durable write crosses the
+    /// ChatStore actor. Serialize those writes and retain the newest handle so
+    /// a Home/FIFO completion waiter can observe the true settled boundary.
+    private func scheduleCancellationAssistantPersistence(
+        _ assistantMessage: AgentMessage,
+        historyIndex: Int,
+        chatMessageID: UUID
+    ) {
+        cancellationPersistenceOutstandingCount += 1
+        let previous = cancellationPersistenceTask
+        cancellationPersistenceTask = Task { @MainActor [weak self] in
+            if let previous {
+                await previous.value
+            }
+            guard let self else { return }
+            let persistedID = await self.persistAgentMessage(assistantMessage)
+            let canAssignID = persistedID != nil
+                && historyIndex >= 0
+                && historyIndex < self.agentHistory.count
+                && self.agentHistory[historyIndex].role == .assistant
+                && self.agentHistory[historyIndex].dbMessageId == nil
+            if let persistedID, canAssignID {
+                self.agentHistory[historyIndex].dbMessageId = persistedID
+                self.cancellationPersistenceOutstandingCount = max(
+                    0,
+                    self.cancellationPersistenceOutstandingCount - 1
+                )
+                return
+            }
+
+            // A nil result is not a durable cancellation checkpoint. Remove the
+            // exact unpersisted suffix when it is still ours; otherwise keep the
+            // barrier raised rather than guessing after MainActor reentrancy.
+            let canRollbackTail = persistedID == nil
+                && historyIndex >= 0
+                && historyIndex == self.agentHistory.count - 1
+                && self.agentHistory[historyIndex].role == .assistant
+                && self.agentHistory[historyIndex].dbMessageId == nil
+            if canRollbackTail {
+                self.agentHistory.removeLast()
+            }
+            let persistenceError = String(
+                localized: "The stopped response could not be saved. Please try again."
+            )
+            if let cancelledBubble = self.messages.first(where: { $0.id == chatMessageID }) {
+                cancelledBubble.error = persistenceError
+            }
+            self.errorMessage = persistenceError
+            self.canResume = false
+            self.cancellationPersistenceBatchFailed = true
+            self.cancellationPersistenceOutstandingCount = max(
+                0,
+                self.cancellationPersistenceOutstandingCount - 1
+            )
+            if let sid = self.sessionId {
+                NotificationCenter.default.post(
+                    name: .chatSessionPersistenceDidFail,
+                    object: sid
+                )
+            }
+            logger.error("[Persist] cancelled assistant checkpoint failed closed historyIndex=\(historyIndex) persisted=\(persistedID != nil) rolledBackTail=\(canRollbackTail)")
+        }
+    }
+
     private func handleUserCancelledCleanup() {
         let blockCount = (messages.last?.role == .assistant) ? messages.last!.blocks.count : -1
         let hasContent = (messages.last?.role == .assistant) ? messages.last!.blocks.contains(where: { !$0.content.isEmpty }) : false
@@ -3967,6 +4860,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // `subscribeToLastMessage` (which already uses last(where: assistant)).
             guard let candidateIdx = messages.lastIndex(where: { $0.role == .assistant }) else { return }
             let last = messages[candidateIdx]
+            last.wasCancelledByUser = true
 
             // Case 1: Cancel during tool execution — the tool loop already committed
             // blocks and appended tool_result to agentHistory.
@@ -4014,12 +4908,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         let assistantMsg = AgentMessage(role: .assistant, parts: tailTextParts)
                         let asstIdx = agentHistory.count
                         agentHistory.append(assistantMsg)
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            if let pid = await self.persistAgentMessage(assistantMsg), asstIdx < self.agentHistory.count {
-                                self.agentHistory[asstIdx].dbMessageId = pid
-                            }
-                        }
+                        scheduleCancellationAssistantPersistence(
+                            assistantMsg,
+                            historyIndex: asstIdx,
+                            chatMessageID: last.id
+                        )
                         // Advance committed counts so the kept blocks survive a later
                         // resume's `removeSubrange(committedBlockCount...)` trim.
                         self.prevCommittedBlockCount = self.committedBlockCount
@@ -4101,12 +4994,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     let assistantMsg = AgentMessage(role: .assistant, parts: textParts)
                     let asstIdx = agentHistory.count
                     agentHistory.append(assistantMsg)
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if let pid = await self.persistAgentMessage(assistantMsg), asstIdx < self.agentHistory.count {
-                            self.agentHistory[asstIdx].dbMessageId = pid
-                        }
-                    }
+                    scheduleCancellationAssistantPersistence(
+                        assistantMsg,
+                        historyIndex: asstIdx,
+                        chatMessageID: last.id
+                    )
                     logger.info("⏹️ Case 2: committed partial text (\(textParts.count) parts) with truncation marker to agentHistory")
                 }
 
@@ -5147,17 +6039,46 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     // the char count + token counts carry the diagnostic signal.
                     logger.warning("[ModelDiag] SUSPICIOUS short final text after \(turnCount) tool turn(s): \(streamResult.assistantText.count) chars, sid=\(sessionId?.prefix(8) ?? "nil") outputTokens=\(turnUsage.outputTokens) contextTokens=\(turnUsage.latestContextTokens ?? 0)")
                 }
-                if let persistedId = await persistAgentMessage(assistantMessage, tokenUsage: turnUsage, thoughtSignatures: sigMap, streamInterruptCount: interruptCount),
-                   assistantAgentIdx < agentHistory.count {
-                    agentHistory[assistantAgentIdx].dbMessageId = persistedId
-                    // [T-error-persist-ios] Persist this turn's error state AFTER the
-                    // row exists + dbMessageId is assigned, keyed by that id, so the
-                    // indicator survives reload. Write UNCONDITIONALLY (incl. nil) so a
-                    // successful (re)stream CLEARS a previously-persisted error rather
-                    // than leaving the stale one in the DB (retry-then-succeed, edge #5).
+                guard let persistedId = await persistAgentMessage(
+                    assistantMessage,
+                    tokenUsage: turnUsage,
+                    thoughtSignatures: sigMap,
+                    streamInterruptCount: interruptCount
+                ) else {
+                    // A response that exists only in memory is not a completed
+                    // durable turn. Surface the failure on the exact assistant
+                    // bubble and stop before either the in-loop injector OR the
+                    // caller's post-loop drain can consume a queued user turn.
+                    let persistenceError = String(
+                        localized: "The response could not be saved. Please try again."
+                    )
                     if msgIdx < messages.count {
-                        await ChatStore.shared.updateMessageErrorInfo(messageId: persistedId, errorInfo: messages[msgIdx].error)
+                        messages[msgIdx].error = persistenceError
                     }
+                    errorMessage = persistenceError
+                    canResume = false
+                    agentCheckpointPersistenceFailed = true
+                    hitTurnLimit = false
+                    if let sid = sessionId {
+                        NotificationCenter.default.post(
+                            name: .chatSessionPersistenceDidFail,
+                            object: sid
+                        )
+                    }
+                    logger.error("[Persist] final assistant turn failed closed msgIdx=\(msgIdx)")
+                    break loopLabel
+                }
+                if assistantAgentIdx < agentHistory.count {
+                    agentHistory[assistantAgentIdx].dbMessageId = persistedId
+                }
+                markAgentCheckpointPersistenceSucceeded()
+                // [T-error-persist-ios] Persist this turn's error state AFTER the
+                // row exists + dbMessageId is assigned, keyed by that id, so the
+                // indicator survives reload. Write UNCONDITIONALLY (incl. nil) so a
+                // successful (re)stream CLEARS a previously-persisted error rather
+                // than leaving the stale one in the DB (retry-then-succeed, edge #5).
+                if msgIdx < messages.count {
+                    await ChatStore.shared.updateMessageErrorInfo(messageId: persistedId, errorInfo: messages[msgIdx].error)
                 }
                 hitTurnLimit = false
 
@@ -5170,29 +6091,41 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 // made it read as in-loop context for this turn. Errors above
                 // (canResume true) still inject: the user's new message takes
                 // precedence over a stale interrupted-banner from this finished turn.
-                if await injectQueuedPromptsAsNewTurn(
+                switch await injectQueuedPromptsAsNewTurn(
                     msgIdx: &msgIdx,
                     committedBlockCount: &committedBlockCount,
                     turnUsage: turnUsage
                 ) {
+                case .injected:
                     // We're continuing with the user's new turn, so this session is
                     // no longer in an interrupted/resumable state. Reset per-turn
                     // usage for the fresh assistant message.
                     canResume = false
                     turnUsage = TokenUsage()
-                    continue
+                    continue loopLabel
+                case .persistenceFailed:
+                    break loopLabel
+                case .none:
+                    break
                 }
                 break
             }
 
             // Build assistant RawMessage now but defer DB write until tool results
             // are ready, so both can be persisted in a single SQLite transaction.
-            let deferredAssistantRaw = await buildRawMessage(assistantMessage, thoughtSignatures: sigMap)
-            // Phase B: write the DB id back into agentHistory immediately — even though
-            // we defer the actual appendMessages to batch with the tool results below,
-            // the id is deterministic and compact lookups rely on it.
-            if let raw = deferredAssistantRaw, assistantAgentIdx < agentHistory.count {
-                agentHistory[assistantAgentIdx].dbMessageId = raw.id
+            guard let deferredAssistantRaw = await buildRawMessage(
+                assistantMessage,
+                thoughtSignatures: sigMap
+            ) else {
+                // Do not execute externally-visible tools when their owning
+                // assistant(tool_use) row cannot even be made canonical.
+                failAssistantCheckpointPersistence(
+                    msgIdx: msgIdx,
+                    context: "mid-loop assistant build",
+                    rollbackHistoryIndices: [assistantAgentIdx]
+                )
+                hitTurnLimit = false
+                break loopLabel
             }
             // Flush any remaining unspoken text (streaming TTS already spoke most sentences)
             do {
@@ -5354,20 +6287,46 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // Batch-persist the deferred assistant message + tool results in one transaction
             let uiBlockCountMid = await MainActor.run { msgIdx < messages.count ? messages[msgIdx].blocks.count : -1 }
             logger.info("[BlocksLost] PERSIST mid-loop (tool) sid=\(sessionId?.prefix(8) ?? "nil") agentParts=\(assistantMessage.parts.count) uiBlocks=\(uiBlockCountMid)")
-            if let toolResultRaw = await buildRawMessage(toolResultMessage, snapshots: pendingSnapshots, toolStatuses: toolStatusStrings) {
-                var batch: [RawMessage] = []
-                if let assistantRaw = deferredAssistantRaw { batch.append(assistantRaw) }
-                batch.append(toolResultRaw)
-                await ChatStore.shared.appendMessages(batch)
-                // Phase B: write the DB id back into agentHistory entries so compact
-                // can resolve boundaries by id.
-                if toolResultAgentIdx < agentHistory.count {
-                    agentHistory[toolResultAgentIdx].dbMessageId = toolResultRaw.id
-                }
-            } else if let assistantRaw = deferredAssistantRaw {
-                await ChatStore.shared.appendMessage(assistantRaw)
-                // (assistantAgentIdx was already populated above via deferredAssistantRaw path)
+            guard let toolResultRaw = await buildRawMessage(
+                toolResultMessage,
+                snapshots: pendingSnapshots,
+                toolStatuses: toolStatusStrings
+            ) else {
+                failAssistantCheckpointPersistence(
+                    msgIdx: msgIdx,
+                    context: "mid-loop tool result build",
+                    rollbackHistoryIndices: [assistantAgentIdx, toolResultAgentIdx]
+                )
+                hitTurnLimit = false
+                break loopLabel
             }
+            do {
+                _ = try await ChatStore.shared.appendMessagesConfirmed([
+                    deferredAssistantRaw,
+                    toolResultRaw,
+                ])
+            } catch {
+                failAssistantCheckpointPersistence(
+                    msgIdx: msgIdx,
+                    context: "mid-loop assistant/tool-result atomic batch",
+                    rollbackHistoryIndices: [assistantAgentIdx, toolResultAgentIdx]
+                )
+                logger.error("[Persist] mid-loop assistant/tool-result batch failed: \(error.localizedDescription)")
+                hitTurnLimit = false
+                break loopLabel
+            }
+
+            // A dbMessageId is evidence of a committed row, so publish both IDs
+            // only after the all-or-nothing transaction returns successfully.
+            if assistantAgentIdx < agentHistory.count {
+                agentHistory[assistantAgentIdx].dbMessageId = deferredAssistantRaw.id
+            }
+            if toolResultAgentIdx < agentHistory.count {
+                agentHistory[toolResultAgentIdx].dbMessageId = toolResultRaw.id
+            }
+            lastKnownDbSortOrder += 2
+            lastKnownDbCount += 2
+            markAgentCheckpointPersistenceSucceeded()
 
             // Signal that tools are done and we're waiting for the model's next response.
             guard msgIdx < messages.count else { break }
@@ -5411,14 +6370,19 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 // assistant blocks, and starts a fresh assistant message. We then
                 // `continue` so the next iteration produces a dedicated response to
                 // the queued prompt — abandoning the rest of the running plan.
-                if await injectQueuedPromptsAsNewTurn(
+                switch await injectQueuedPromptsAsNewTurn(
                     msgIdx: &msgIdx,
                     committedBlockCount: &committedBlockCount,
                     turnUsage: turnUsage
                 ) {
+                case .injected:
                     canResume = false
                     turnUsage = TokenUsage()
-                    continue
+                    continue loopLabel
+                case .persistenceFailed:
+                    break loopLabel
+                case .none:
+                    break
                 }
             }
 
@@ -5827,4 +6791,3 @@ enum LLMProviderError: LocalizedError {
         }
     }
 }
-

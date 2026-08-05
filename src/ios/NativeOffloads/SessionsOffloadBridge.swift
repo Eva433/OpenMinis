@@ -10,6 +10,28 @@ import Foundation
 
 private let logger = AppLogger(category: "SessionsOffload")
 
+private enum SessionsOffloadAttachmentError: LocalizedError {
+    case unreadable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unreadable(let path):
+            return "Attachment is unreadable or does not exist: \(path)"
+        }
+    }
+}
+
+private enum SessionsOffloadModelError: LocalizedError {
+    case unavailable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(let reference):
+            return "The requested model is no longer available: \(reference)"
+        }
+    }
+}
+
 @objc public class SessionsOffloadBridge: NSObject {
 
     // MARK: - List / Search Sessions
@@ -181,6 +203,18 @@ private let logger = AppLogger(category: "SessionsOffload")
         }
     }
 
+    @MainActor
+    private static func isAvailableExplicitModelEntry(
+        _ entry: ModelEntry,
+        store: ProviderConfigStore
+    ) -> Bool {
+        guard !entry.isHidden,
+              let instance = store.instance(for: entry.providerInstanceId) else {
+            return false
+        }
+        return instance.isEnabled && instance.hasAnyCredential
+    }
+
     /// Wait for `vm.isProcessing` to flip to false OR a timeout to elapse.
     /// Returns true if completed, false if timed out.
     @MainActor
@@ -203,21 +237,36 @@ private let logger = AppLogger(category: "SessionsOffload")
         }
     }
 
-    /// Load attachment files from disk and stage them on the VM.
-    /// Returns the number of attachments successfully added.
+    /// Read every requested file first, then atomically cache the whole batch.
+    /// The returned cache files remain detached from the visible composer.
     @MainActor
-    private static func stageAttachments(paths: [String], on vm: AIChatViewModel) -> Int {
-        var added = 0
+    private static func stageAttachments(
+        paths: [String],
+        on vm: AIChatViewModel
+    ) throws -> [InputAttachment] {
+        var payloads: [CokeExternalAttachmentPayload] = []
         for path in paths {
-            guard let data = FileManager.default.contents(atPath: path), !data.isEmpty else {
-                logger.info("attachment file unreadable or empty: \(path)")
-                continue
+            guard let data = FileManager.default.contents(atPath: path) else {
+                throw SessionsOffloadAttachmentError.unreadable(path)
             }
             let name = (path as NSString).lastPathComponent
-            vm.addDataAttachment(data: data, fileName: name)
-            added += 1
+            payloads.append(CokeExternalAttachmentPayload(
+                data: data,
+                fileName: name,
+                sourceDescription: path
+            ))
         }
-        return added
+        return try CokeExternalAttachmentStager.stage(payloads, on: vm)
+    }
+
+    private static func attachmentErrorCode(_ error: Error) -> String {
+        if let stagingError = error as? CokeExternalAttachmentStagingError {
+            return stagingError.errorCode
+        }
+        if error is SessionsOffloadAttachmentError {
+            return "attachment_unreadable"
+        }
+        return "attachment_staging_failed"
     }
 
     // MARK: - Send Prompt
@@ -247,21 +296,24 @@ private let logger = AppLogger(category: "SessionsOffload")
         var output: [String: Any] = [:]
 
         Task { @MainActor in
-            // Resolve / create the VM.
-            let vm: AIChatViewModel
-            let isNew: Bool
-            if let sid = sessionId, !sid.isEmpty {
-                let (cached, fresh) = ViewModelCache.shared.getOrCreate(for: sid)
-                vm = cached
-                if fresh { await vm.loadSession() }
-                isNew = false
-            } else {
-                vm = ViewModelCache.shared.createDraft()
-                vm.sessionSource = source.isEmpty ? "cli" : source
-                _ = await vm.ensureSessionReturningId()
-                isNew = true
+            // Coke exposes one Home conversation. Session-targeted CLI calls
+            // normalize to that same VM instead of creating hidden sessions.
+            let resolvedHome: (vm: AIChatViewModel, created: Bool)
+            do {
+                resolvedHome = try await CokeHomeConversation.resolveViewModel(
+                    source: source.isEmpty ? "cli" : source
+                )
+            } catch {
+                output = [
+                    "ok": false,
+                    "error": "home_unavailable",
+                    "message": error.localizedDescription,
+                ]
+                sem.signal()
+                return
             }
-
+            let vm = resolvedHome.vm
+            let isNew = resolvedHome.created
             guard let sid = vm.sessionId else {
                 output = [
                     "ok": false,
@@ -271,10 +323,12 @@ private let logger = AppLogger(category: "SessionsOffload")
                 return
             }
 
-            // Apply model override if requested.
+            let providerStore = ProviderConfigStore.shared
+            let previousBinding = providerStore.binding(for: sid)
+            // Validate a requested override before reserving the shared turn.
+            var requestedModelEntry: ModelEntry?
             if let entryId = modelEntryId, !entryId.isEmpty {
-                let store = ProviderConfigStore.shared
-                guard store.entry(for: entryId) != nil else {
+                guard let entry = providerStore.entry(for: entryId) else {
                     output = [
                         "ok": false,
                         "error": "model_not_found",
@@ -283,31 +337,112 @@ private let logger = AppLogger(category: "SessionsOffload")
                     sem.signal()
                     return
                 }
-                let binding = SessionModelBinding(
-                    sessionId: sid,
-                    primarySource: .directEntry(modelEntryId: entryId)
-                )
-                store.setBinding(binding, for: sid)
+                guard isAvailableExplicitModelEntry(entry, store: providerStore) else {
+                    output = [
+                        "ok": false,
+                        "error": "model_unavailable",
+                        "model_entry_id": entryId,
+                        "message": "The requested model is not available on this device.",
+                    ]
+                    sem.signal()
+                    return
+                }
+                requestedModelEntry = entry
             }
 
-            // Attachments.
-            _ = stageAttachments(paths: attachmentPaths, on: vm)
-
-            // Send.
-            vm.inputText = prompt
-            vm.send()
-
-            // Resolve model name for the response.
-            var modelName = vm.selectedModel.displayName
-            if let binding = ProviderConfigStore.shared.binding(for: sid),
-               let resolved = resolveBindingModelName(binding) {
-                modelName = resolved
+            let stagedAttachments: [InputAttachment]
+            do {
+                stagedAttachments = try stageAttachments(paths: attachmentPaths, on: vm)
+            } catch {
+                output = [
+                    "ok": false,
+                    "error": attachmentErrorCode(error),
+                    "session_id": sid,
+                    "message": error.localizedDescription,
+                ]
+                sem.signal()
+                return
             }
+            var attachmentsTransferredToTurn = false
+            defer {
+                if !attachmentsTransferredToTurn {
+                    AIChatViewModel.cleanupAttachmentFiles(stagedAttachments)
+                }
+            }
+
+            let turn: CokeHomeTurnHandle
+            do {
+                turn = try CokeHomeConversation.dispatchTurnIfImmediatelyAvailable(
+                    on: vm,
+                    text: prompt,
+                    validate: { _ in
+                        guard let entryId = modelEntryId, !entryId.isEmpty else { return }
+                        guard let currentEntry = providerStore.entry(for: entryId),
+                              isAvailableExplicitModelEntry(
+                                currentEntry,
+                                store: providerStore
+                              ) else {
+                            throw SessionsOffloadModelError.unavailable(entryId)
+                        }
+                        requestedModelEntry = currentEntry
+                    }
+                ) { home in
+                    if let requestedModelEntry {
+                        let binding = SessionModelBinding(
+                            sessionId: sid,
+                            primarySource: .directEntry(
+                                modelEntryId: requestedModelEntry.id,
+                                compositeKey: requestedModelEntry.compositeKey
+                            )
+                        )
+                        providerStore.setBinding(binding, for: sid)
+                    }
+                    home.sessionSource = source.isEmpty ? "cli" : source
+                    if !stagedAttachments.isEmpty {
+                        home.attachments.append(contentsOf: stagedAttachments)
+                    }
+                }
+                attachmentsTransferredToTurn = true
+            } catch {
+                // A context rejection runs `prepare` before send() can decide;
+                // roll back a transient model override with the rest of the
+                // rejected external payload.
+                if modelEntryId?.isEmpty == false {
+                    if let previousBinding {
+                        providerStore.setBinding(previousBinding, for: sid)
+                    } else {
+                        providerStore.removeBinding(for: sid)
+                    }
+                }
+                let code: String
+                if error is SessionsOffloadModelError {
+                    code = "model_unavailable"
+                } else if let cokeError = error as? CokeHomeConversationError,
+                   case .homeBusy = cokeError {
+                    code = "home_busy"
+                } else {
+                    code = "send_rejected"
+                }
+                output = [
+                    "ok": false,
+                    "error": code,
+                    "session_id": sid,
+                    "message": error.localizedDescription,
+                ]
+                sem.signal()
+                return
+            }
+
+            let modelName = CokeHomeConversation.turnStatus(
+                for: sid,
+                turnID: turn.turnID
+            )?.modelName ?? vm.selectedModel.displayName
 
             output = [
                 "ok": true,
                 "action": "send",
                 "session_id": sid,
+                "turn_id": turn.turnID,
                 "is_new_session": isNew,
                 "model_name": modelName,
                 "status": "Running",
@@ -343,6 +478,16 @@ private let logger = AppLogger(category: "SessionsOffload")
         var output: [String: Any] = [:]
 
         Task { @MainActor in
+            guard CokeHomeConversation.allowsHistoryRewrite else {
+                output = [
+                    "ok": false,
+                    "error": "history_rewrite_unsupported",
+                    "session_id": CokeHomeConversation.persistedSessionID ?? sessionId,
+                    "message": "Coke Home retry-from-history is disabled until projection reconciliation exists.",
+                ]
+                sem.signal()
+                return
+            }
             let (vm, fresh) = ViewModelCache.shared.getOrCreate(for: sessionId)
             if fresh { await vm.loadSession() }
 
@@ -372,15 +517,37 @@ private let logger = AppLogger(category: "SessionsOffload")
             // Build replacement attachments (mirror RetryRunIntent's stage-then-detach pattern).
             var replacementAttachments: [InputAttachment]? = nil
             if !attachmentPaths.isEmpty {
-                let countBefore = vm.attachments.count
-                _ = stageAttachments(paths: attachmentPaths, on: vm)
-                if vm.attachments.count > countBefore {
-                    replacementAttachments = Array(vm.attachments.dropFirst(countBefore))
-                    vm.attachments.removeSubrange(countBefore...)
+                do {
+                    replacementAttachments = try stageAttachments(
+                        paths: attachmentPaths,
+                        on: vm
+                    )
+                } catch {
+                    output = [
+                        "ok": false,
+                        "error": attachmentErrorCode(error),
+                        "session_id": sessionId,
+                        "message": error.localizedDescription,
+                    ]
+                    sem.signal()
+                    return
                 }
             }
 
             vm.retryFromMessage(targetMessage.id, replacementAttachments: replacementAttachments)
+            guard vm.isProcessing else {
+                if let replacementAttachments {
+                    AIChatViewModel.cleanupAttachmentFiles(replacementAttachments)
+                }
+                output = [
+                    "ok": false,
+                    "error": "send_rejected",
+                    "session_id": sessionId,
+                    "message": "Coke Home could not accept this retry.",
+                ]
+                sem.signal()
+                return
+            }
 
             // Resolve model name.
             var modelName = vm.selectedModel.displayName
@@ -407,39 +574,49 @@ private let logger = AppLogger(category: "SessionsOffload")
 
     // MARK: - Open Session (navigate UI to a given session)
 
-    /// Routes the app UI to the given session, mirroring what
-    /// `minis://sessions/<id>` does. Validates that the session exists
-    /// (via ChatStore) before posting the open-session notification so
-    /// a typo from the CLI doesn't leave the user staring at a stale
-    /// navigation. Returns immediately — UI navigation happens on the
-    /// main actor on the next runloop.
+    /// Legacy session ids are accepted for CLI compatibility, but Coke has one
+    /// visible conversation: every open request resolves and reports Home.
     @objc public static func openSession(sessionId: String) -> NSDictionary {
         let sem = DispatchSemaphore(value: 0)
         var output: [String: Any] = [:]
 
-        Task.detached {
-            let session = await ChatStore.shared.getSession(sessionId)
-            guard let session else {
+        Task { @MainActor in
+            let home: (vm: AIChatViewModel, created: Bool)
+            do {
+                home = try await CokeHomeConversation.resolveViewModel(source: "cli-open")
+            } catch {
                 output = [
                     "ok": false,
                     "action": "open",
-                    "error": "session_not_found",
-                    "session_id": sessionId,
+                    "error": "home_unavailable",
+                    "requested_session_id": sessionId,
+                    "message": error.localizedDescription,
                 ]
                 sem.signal()
                 return
             }
-            await MainActor.run {
-                NotificationCenter.default.post(
-                    name: .openSessionFromIntent,
-                    object: nil,
-                    userInfo: ["sessionId": session.id]
-                )
+
+            guard let homeSessionID = home.vm.sessionId,
+                  let session = await ChatStore.shared.getSession(homeSessionID) else {
+                output = [
+                    "ok": false,
+                    "action": "open",
+                    "error": "home_unavailable",
+                    "requested_session_id": sessionId,
+                ]
+                sem.signal()
+                return
             }
+            NotificationCenter.default.post(
+                name: .openSessionFromIntent,
+                object: nil,
+                userInfo: ["sessionId": homeSessionID]
+            )
             output = [
                 "ok": true,
                 "action": "open",
-                "session_id": session.id,
+                "session_id": homeSessionID,
+                "requested_session_id": sessionId,
                 "title": session.title ?? "",
             ]
             sem.signal()
@@ -451,17 +628,56 @@ private let logger = AppLogger(category: "SessionsOffload")
     // MARK: - Get Session Status
 
     /// Query session status — works whether or not the VM is in cache.
-    @objc public static func getSessionStatus(sessionId: String) -> NSDictionary {
+    @objc public static func getSessionStatus(
+        sessionId: String,
+        turnId: String?
+    ) -> NSDictionary {
         let sem = DispatchSemaphore(value: 0)
         var output: [String: Any] = [:]
 
         Task { @MainActor in
-            // SessionActivityTracker is the authoritative is-running signal —
-            // VM may have been evicted from cache but the tracker survives.
-            let isRunning = SessionActivityTracker.shared.isActive(sessionId)
+            let requestedTurnID = turnId?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let exactTurn: CokeHomeTurnStatusSnapshot?
+            if let requestedTurnID, !requestedTurnID.isEmpty {
+                exactTurn = CokeHomeConversation.turnStatus(
+                    for: sessionId,
+                    turnID: requestedTurnID
+                )
+            } else {
+                // No --turn keeps the established whole-session status. The
+                // external registry cannot represent newer visible UI turns.
+                exactTurn = nil
+            }
+            if let requestedTurnID, !requestedTurnID.isEmpty, exactTurn == nil {
+                output = [
+                    "ok": false,
+                    "error": "turn_not_found",
+                    "session_id": sessionId,
+                    "turn_id": requestedTurnID,
+                    "message": "Turn \(requestedTurnID) is no longer available.",
+                ]
+                sem.signal()
+                return
+            }
+            let isRunning = exactTurn?.state == .running
+                || (exactTurn == nil && SessionActivityTracker.shared.isActive(sessionId))
 
-            // Pull canonical session metadata from the DB.
-            let session = await ChatStore.shared.getSession(sessionId)
+            // Pull canonical session metadata from a checked DB read. A
+            // transient SQLite failure is not evidence that the row is gone.
+            let session: ChatSession?
+            do {
+                session = try await ChatStore.shared.getSessionChecked(sessionId)
+            } catch {
+                output = [
+                    "ok": false,
+                    "error": "status_unavailable",
+                    "session_id": sessionId,
+                    "message": error.localizedDescription,
+                ]
+                sem.signal()
+                return
+            }
             guard let session else {
                 output = [
                     "ok": false,
@@ -473,16 +689,17 @@ private let logger = AppLogger(category: "SessionsOffload")
             }
 
             // Resolve model display name via the session binding.
-            var modelName = session.modelId
-            if let binding = ProviderConfigStore.shared.binding(for: sessionId),
+            var modelName = exactTurn?.modelName ?? session.modelId
+            if exactTurn == nil,
+               let binding = ProviderConfigStore.shared.binding(for: sessionId),
                let resolved = resolveBindingModelName(binding) {
                 modelName = resolved
             }
 
             // lastMessage / lastTool: prefer live VM when cached, fall back to DB.
-            var lastMessage = session.lastMessage ?? ""
+            var lastMessage = exactTurn?.responseText ?? ""
             var lastTool = ""
-            if let vm = ViewModelCache.shared.get(for: sessionId) {
+            if exactTurn == nil, let vm = ViewModelCache.shared.get(for: sessionId) {
                 if let lastAssistant = vm.messages.last(where: { $0.role == .assistant }) {
                     let textBlocks = lastAssistant.blocks
                         .filter { $0.kind == .text }
@@ -499,6 +716,8 @@ private let logger = AppLogger(category: "SessionsOffload")
                         lastTool = toolBlock.toolSummary ?? toolBlock.toolDescription
                     }
                 }
+            } else if exactTurn == nil {
+                lastMessage = session.lastMessage ?? ""
             }
 
             let dateFmt = DateFormatter()
@@ -509,12 +728,16 @@ private let logger = AppLogger(category: "SessionsOffload")
                 "action": "status",
                 "data": [
                     "session_id": session.id,
+                    "turn_id": exactTurn?.turnID ?? "",
                     "title": session.title ?? "",
                     "model_name": modelName,
                     "is_running": isRunning,
+                    "state": exactTurn?.state.rawValue ?? (isRunning ? "Running" : "Idle"),
                     "last_message": lastMessage,
                     "last_tool": lastTool,
-                    "updated_at": dateFmt.string(from: session.updatedAt),
+                    "error_message": exactTurn?.failureDescription ?? "",
+                    "prompt": exactTurn?.prompt ?? "",
+                    "updated_at": dateFmt.string(from: exactTurn?.updatedAt ?? session.updatedAt),
                 ] as [String: Any],
             ]
             sem.signal()

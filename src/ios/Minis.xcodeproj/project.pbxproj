@@ -64,6 +64,12 @@
 		C0B1AF9A75C90C3C178A8804 /* VoiceTextSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7656F4130247E4002A3AC0C /* VoiceTextSanitizer.swift */; };
 		E51000001 /* MinisApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000011 /* MinisApp.swift */; };
 		E51000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000012 /* ContentView.swift */; };
+		C0CE00000000000000000101 /* CokeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0CE00000000000000000201 /* CokeModels.swift */; };
+		C0CE00000000000000000102 /* CokeProactiveContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0CE00000000000000000202 /* CokeProactiveContracts.swift */; };
+		C0CE00000000000000000103 /* CokeCaptureCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0CE00000000000000000203 /* CokeCaptureCoordinator.swift */; };
+		C0CE00000000000000000104 /* CokeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0CE00000000000000000204 /* CokeStore.swift */; };
+		C0CE00000000000000000105 /* CokeAppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0CE00000000000000000205 /* CokeAppState.swift */; };
+		C0CE00000000000000000106 /* CokeRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0CE00000000000000000206 /* CokeRootView.swift */; };
 		E51000003 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E51000013 /* Assets.xcassets */; };
 		E51000004 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E51000014 /* Preview Assets.xcassets */; };
 		E52000001 /* LLMTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E52000011 /* LLMTypes.swift */; };
@@ -653,6 +659,12 @@
 		E51000010 /* Minis.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Minis.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E51000011 /* MinisApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MinisApp.swift; sourceTree = "<group>"; };
 		E51000012 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		C0CE00000000000000000201 /* CokeModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CokeModels.swift; sourceTree = "<group>"; };
+		C0CE00000000000000000202 /* CokeProactiveContracts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CokeProactiveContracts.swift; sourceTree = "<group>"; };
+		C0CE00000000000000000203 /* CokeCaptureCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CokeCaptureCoordinator.swift; sourceTree = "<group>"; };
+		C0CE00000000000000000204 /* CokeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CokeStore.swift; sourceTree = "<group>"; };
+		C0CE00000000000000000205 /* CokeAppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CokeAppState.swift; sourceTree = "<group>"; };
+		C0CE00000000000000000206 /* CokeRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CokeRootView.swift; sourceTree = "<group>"; };
 		E51000013 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E51000014 /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		E52000011 /* LLMTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LLMTypes.swift; sourceTree = "<group>"; };
@@ -1277,6 +1289,7 @@
 			isa = PBXGroup;
 			children = (
 				E51000011 /* MinisApp.swift */,
+				C0CE00000000000000000300 /* Coke */,
 				E5QA0102 /* AppDelegate.swift */,
 				E5E000018 /* Minis.entitlements */,
 				E5PV00002 /* PrivacyInfo.xcprivacy */,
@@ -1558,6 +1571,35 @@
 				EAB000060 /* Sync */,
 			);
 			path = Views;
+			sourceTree = "<group>";
+		};
+		C0CE00000000000000000300 /* Coke */ = {
+			isa = PBXGroup;
+			children = (
+				C0CE00000000000000000301 /* Core */,
+				C0CE00000000000000000302 /* UI */,
+			);
+			path = Coke;
+			sourceTree = "<group>";
+		};
+		C0CE00000000000000000301 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				C0CE00000000000000000201 /* CokeModels.swift */,
+				C0CE00000000000000000202 /* CokeProactiveContracts.swift */,
+				C0CE00000000000000000203 /* CokeCaptureCoordinator.swift */,
+				C0CE00000000000000000204 /* CokeStore.swift */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		C0CE00000000000000000302 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				C0CE00000000000000000205 /* CokeAppState.swift */,
+				C0CE00000000000000000206 /* CokeRootView.swift */,
+			);
+			path = UI;
 			sourceTree = "<group>";
 		};
 		E5E000030 /* ShareExtension */ = {
@@ -2462,6 +2504,12 @@
 				BB1000100F700000000000AA /* ContextPolicy.swift in Sources */,
 				AADDA9E12F6ECCF400B66649 /* ThumbnailCache.swift in Sources */,
 				E51000002 /* ContentView.swift in Sources */,
+				C0CE00000000000000000101 /* CokeModels.swift in Sources */,
+				C0CE00000000000000000102 /* CokeProactiveContracts.swift in Sources */,
+				C0CE00000000000000000103 /* CokeCaptureCoordinator.swift in Sources */,
+				C0CE00000000000000000104 /* CokeStore.swift in Sources */,
+				C0CE00000000000000000105 /* CokeAppState.swift in Sources */,
+				C0CE00000000000000000106 /* CokeRootView.swift in Sources */,
 				AA26CCBA2F31080100AECF2D /* ISHKernel.m in Sources */,
 				E5JB00001 /* JiebaWrapper.mm in Sources */,
 				E5JB00002 /* TextSegmenter.swift in Sources */,

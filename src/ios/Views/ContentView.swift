@@ -4496,6 +4496,9 @@ private struct SteppedSlider: View {
 }
 
 private struct AppearanceSettingsView: View {
+    /// Coke always reopens its single Home conversation, so the legacy launch
+    /// session picker would promise navigation modes that its shell ignores.
+    var hidesLaunchSession = false
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
     @AppStorage("appIconMode") private var appIconMode: Int = 0
     @AppStorage("appLanguage") private var appLanguage: String = ""
@@ -4549,17 +4552,19 @@ private struct AppearanceSettingsView: View {
                 }
             }
 
-            Section {
-                Picker("Launch Session", selection: $launchScreen) {
-                    Text("Auto").tag(0)
-                    Text("Last Session").tag(1)
-                    Text("New Chat").tag(2)
-                    Text("Home").tag(3)
+            if !hidesLaunchSession {
+                Section {
+                    Picker("Launch Session", selection: $launchScreen) {
+                        Text("Auto").tag(0)
+                        Text("Last Session").tag(1)
+                        Text("New Chat").tag(2)
+                        Text("Home").tag(3)
+                    }
+                } header: {
+                    Text("Launch Session")
+                } footer: {
+                    Text("Choose what to show when the app starts. \"Auto\" opens a new chat if the last session is older than 15 minutes.")
                 }
-            } header: {
-                Text("Launch Session")
-            } footer: {
-                Text("Choose what to show when the app starts. \"Auto\" opens a new chat if the last session is older than 15 minutes.")
             }
 
             Section {
@@ -4791,13 +4796,22 @@ private enum SettingsDestination: Hashable {
     case mcpServerDetail(serverId: String)
 }
 
-private struct SettingsSheet: View {
+struct SettingsSheet: View {
     @Binding var showTerminal: Bool
+    let usesSingleHomeConversation: Bool
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var deepLink = DeepLinkCoordinator.shared
     @State private var navPath = NavigationPath()
     @State private var showFeedbackDialog = false
+
+    init(
+        showTerminal: Binding<Bool>,
+        usesSingleHomeConversation: Bool = false
+    ) {
+        _showTerminal = showTerminal
+        self.usesSingleHomeConversation = usesSingleHomeConversation
+    }
 
     var body: some View {
         NavigationStack(path: $navPath) {
@@ -4832,7 +4846,9 @@ private struct SettingsSheet: View {
 
                 Section("Appearance") {
                     NavigationLink {
-                        AppearanceSettingsView()
+                        AppearanceSettingsView(
+                            hidesLaunchSession: usesSingleHomeConversation
+                        )
                     } label: {
                         Label {
                             Text("Appearance")
@@ -5113,7 +5129,9 @@ private struct SettingsSheet: View {
                     LogManagementView(initialTab: deepLink.pendingLogsTab ?? "logs")
                         .onAppear { deepLink.pendingLogsTab = nil }
                 case .appearance:
-                    AppearanceSettingsView()
+                    AppearanceSettingsView(
+                        hidesLaunchSession: usesSingleHomeConversation
+                    )
                 case .background:
                     EnhancedBackgroundSettingsView()
                 case .about:
@@ -5410,4 +5428,3 @@ private struct ForceSyncToastBanner: View {
         .frame(maxWidth: 480)
     }
 }
-
