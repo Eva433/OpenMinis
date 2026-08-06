@@ -14,7 +14,7 @@ set -e
 #   - Xcode with iOS SDK
 #   - Python 3 with meson (pip3 install meson)
 #   - Ninja (brew install ninja)
-#   - LLVM/Clang (brew install llvm) - required for VDSO compilation
+#   - LLVM/Clang + LLD (brew install llvm lld) - required for VDSO compilation
 #   - libarchive (brew install libarchive)
 #
 # Usage:
@@ -87,9 +87,11 @@ check_prerequisites() {
         log_error "Xcode command line tools are required. Install with: xcode-select --install"
     fi
 
-    # Check for LLVM (needed for VDSO)
+    # Check for LLVM and LLD (needed for the Linux VDSO)
     LLVM_CLANG=""
-    for clang_path in "/opt/homebrew/opt/llvm/bin/clang" "/usr/local/opt/llvm/bin/clang" "/opt/local/bin/clang"; do
+    # Keep this order aligned with vdso/arm64/meson.build so the preflight
+    # validates the same compiler Meson will select on dual-Homebrew systems.
+    for clang_path in "/usr/local/opt/llvm/bin/clang" "/opt/homebrew/opt/llvm/bin/clang" "/opt/local/bin/clang"; do
         if [ -x "$clang_path" ]; then
             LLVM_CLANG="$clang_path"
             break
@@ -97,11 +99,47 @@ check_prerequisites() {
     done
 
     if [ -z "$LLVM_CLANG" ]; then
-        log_warning "LLVM Clang not found. VDSO may not build correctly."
-        log_warning "Install with: brew install llvm"
-    else
-        log_info "Found LLVM Clang: $LLVM_CLANG"
+        log_error "LLVM Clang is required. Install with: brew install llvm lld"
     fi
+
+    LLVM_LLD=""
+    for lld_path in "/opt/homebrew/opt/lld/bin/ld.lld" "/usr/local/opt/lld/bin/ld.lld" "/opt/local/bin/ld.lld"; do
+        if [ -x "$lld_path" ]; then
+            LLVM_LLD="$lld_path"
+            break
+        fi
+    done
+
+    if [ -z "$LLVM_LLD" ]; then
+        log_error "LLVM LLD is required. Install with: brew install lld"
+    fi
+
+    # Meson's VDSO command selects LLVM Clang by absolute path but invokes
+    # ld.lld through PATH. Add only LLD here so the iOS objects continue to use
+    # Xcode's Apple Clang from the cross file's plain `clang` entry.
+    export PATH="$(dirname "$LLVM_LLD"):$PATH"
+
+    log_info "Found LLVM Clang: $LLVM_CLANG"
+    log_info "Found LLVM LLD: $LLVM_LLD"
+
+    # Verify the exact Linux guest VDSO toolchain before Meson caches it.
+    VDSO_LINK_CHECK=$(mktemp "${TMPDIR:-/tmp}/minis-vdso-check.XXXXXX")
+    if ! "$LLVM_CLANG" \
+        -target aarch64-linux-gnu \
+        -fuse-ld=lld \
+        -o "$VDSO_LINK_CHECK" \
+        "$ISH_DIR/vdso/arm64/vdso.S" \
+        "$ISH_DIR/vdso/arm64/vdso.c" \
+        -nostdlib \
+        -Wl,-T,"$ISH_DIR/vdso/arm64/vdso.lds" \
+        -Wl,--hash-style,sysv \
+        -shared \
+        -fPIC \
+        -ffreestanding; then
+        rm -f "$VDSO_LINK_CHECK"
+        log_error "LLVM Clang could not link the ARM64 Linux VDSO with LLD"
+    fi
+    rm -f "$VDSO_LINK_CHECK"
 
     log_success "Prerequisites check passed"
 }
@@ -421,8 +459,10 @@ main() {
         log_error "iSH directory not found at $ISH_DIR"
     fi
 
-    check_prerequisites
     init_submodules
+    # The VDSO preflight reads sources from the iSH checkout, so initialize
+    # submodules before validating its LLVM/LLD link command.
+    check_prerequisites
     setup_cross_compile
     build_ish
     copy_outputs

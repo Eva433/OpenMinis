@@ -4084,7 +4084,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             logger.info("📨[DRAIN] Draining \(queued.count) queued prompt(s)")
 
             let queuedIds = Set(queued.map(\.id))
-            let queuedMessageIDs = Set(self.messages.compactMap { message in
+            let queuedMessageIDs: Set<UUID> = Set(self.messages.compactMap { message in
                 guard let queuedPromptID = message.queuedPromptId,
                       queuedIds.contains(queuedPromptID) else { return nil }
                 return message.id
@@ -4320,7 +4320,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         promptQueue.removeAll()
         let allQueued = queued + laterQueued
         let laterQueuedIDs = Set(laterQueued.map(\.id))
-        let laterChatMessageIDs = Set(messages.compactMap { message in
+        let laterChatMessageIDs: Set<UUID> = Set(messages.compactMap { message in
             guard let queuedPromptID = message.queuedPromptId,
                   laterQueuedIDs.contains(queuedPromptID) else { return nil }
             return message.id
@@ -4443,7 +4443,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         promptQueue.removeAll()
         // Mark corresponding chat messages as no longer queued (remove dashed border + X)
         let queuedIds = Set(queued.map(\.id))
-        let queuedMessageIDs = Set(messages.compactMap { message in
+        let queuedMessageIDs: Set<UUID> = Set(messages.compactMap { message in
             guard let queuedPromptID = message.queuedPromptId,
                   queuedIds.contains(queuedPromptID) else { return nil }
             return message.id

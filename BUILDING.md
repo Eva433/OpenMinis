@@ -76,12 +76,17 @@ without setting this.
 | Tool | Version / notes |
 |---|---|
 | macOS | Apple Silicon strongly recommended (see the simulator note below) |
-| Xcode | With the iOS SDK; the project targets **iOS 26.2** and **Swift 6.0** |
-| Homebrew packages | `brew install ninja llvm libarchive pkg-config` |
+| Xcode | With the iOS SDK; app targets use **iOS 16.0** / **Swift 5.0** (widget: iOS 16.2), while test targets use **iOS 26.2** / **Swift 6.0** |
+| Homebrew packages | `brew install ninja llvm lld libarchive pkg-config` |
 | Python 3 + Meson | `pip3 install meson` |
 
-`llvm` is needed to compile the guest VDSO, `libarchive` to unpack the rootfs,
-and Meson/Ninja to build the iSH kernel.
+`llvm` and `lld` are needed to compile and link the guest VDSO, `libarchive`
+to unpack the rootfs, and Meson/Ninja to build the iSH kernel. Homebrew ships
+`lld` separately from `llvm` in current releases.
+
+Install the matching iOS platform component under **Xcode > Settings >
+Components** as well. Having the iPhoneOS SDK files alone may not be enough for
+destination discovery or Interface Builder resource compilation.
 
 ### 1. Build the native dependencies
 
