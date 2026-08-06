@@ -18,18 +18,23 @@ final class CokeAppState: ObservableObject {
     private let captureCoordinator: CokeCaptureCoordinator
     private let isPersistentStoreAvailable: Bool
 
-    private static let ownerDefaultsKey = "coke.ownerUserId"
     private var reloadGeneration: UInt64 = 0
     private var isProjectionOutboxDrainRunning = false
     private var projectionOutboxDrainRequested = false
 
     private init() {
-        ownerUserID = Self.resolveDeviceOwnerID()
+        ownerUserID = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: SharedContainerStore.sharedDefaults,
+            legacyDefaults: .standard
+        )
 
         let resolvedStore: CokeStore
         let resolvedStoreIsPersistent: Bool
         var bootstrapError: String?
         do {
+            // CokeStore deliberately remains main-app private in Phase 0.
+            // Extensions hand content to the main app through the App Group;
+            // they do not open this WAL database from another process.
             let applicationSupport = try FileManager.default.url(
                 for: .applicationSupportDirectory,
                 in: .userDomainMask,
@@ -289,23 +294,4 @@ final class CokeAppState: ObservableObject {
         }
     }
 
-    private static func resolveDeviceOwnerID() -> CokeOwnerID {
-        let defaults = UserDefaults.standard
-        if let stored = defaults.string(forKey: ownerDefaultsKey) {
-            let normalized = stored.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !normalized.isEmpty {
-                if normalized != stored {
-                    defaults.set(normalized, forKey: ownerDefaultsKey)
-                }
-                return CokeOwnerID(rawValue: normalized)
-            }
-        }
-
-        // Phase 0 has no account login yet. A generated UUID is still a real,
-        // stable tenant key (unlike a shared "local" sentinel). Account login
-        // will replace this identity provider and migrate this owner's rows.
-        let generated = UUID().uuidString.lowercased()
-        defaults.set(generated, forKey: ownerDefaultsKey)
-        return CokeOwnerID(rawValue: generated)
-    }
 }

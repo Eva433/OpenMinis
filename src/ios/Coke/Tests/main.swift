@@ -20,6 +20,8 @@ struct CokeCoreChecks {
         print("✓ explicit intent parser")
         try checkOwnerNormalization()
         print("✓ normalized owner identity")
+        try await checkOwnerDefaultsMigration()
+        print("✓ App Group owner identity migration")
         try checkProactivePolicyDefaults()
         print("✓ consent-safe proactive defaults")
         try await checkProactiveReferenceGuards()
@@ -52,7 +54,7 @@ struct CokeCoreChecks {
         print("✓ persistence across database reopen")
         try checkMigrationSafety()
         print("✓ transactional migration and future-version rejection")
-        print("CokeCoreChecks: all 18 checks passed")
+        print("CokeCoreChecks: all 19 checks passed")
     }
 
     private static func checkParser() throws {
@@ -109,6 +111,222 @@ struct CokeCoreChecks {
         let encoded = try JSONEncoder().encode(normalized)
         let decoded = try JSONDecoder().decode(CokeOwnerID.self, from: encoded)
         try expect(decoded == ownerA, "Normalized owner identity did not round-trip")
+    }
+
+    private static func checkOwnerDefaultsMigration() async throws {
+        var persistentDomains: [String] = []
+        func isolatedDefaults(_ label: String) throws -> UserDefaults {
+            let domain = "CokeCoreChecks.Owner.\(label).\(UUID().uuidString)"
+            persistentDomains.append(domain)
+            guard let defaults = UserDefaults(suiteName: domain) else {
+                throw CheckFailure(description: "Could not create isolated UserDefaults")
+            }
+            defaults.removePersistentDomain(forName: domain)
+            return defaults
+        }
+        defer {
+            for domain in persistentDomains {
+                UserDefaults.standard.removePersistentDomain(forName: domain)
+            }
+        }
+
+        // Existing main-app data is authoritative and is copied, normalized,
+        // into the App Group without generating a replacement tenant.
+        let legacyOnly = try isolatedDefaults("legacy-only")
+        let sharedFromLegacy = try isolatedDefaults("shared-from-legacy")
+        legacyOnly.set("  existing-owner\n", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        var legacyGeneratorCalls = 0
+        let migratedLegacy = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: sharedFromLegacy,
+            legacyDefaults: legacyOnly,
+            generateRawValue: {
+                legacyGeneratorCalls += 1
+                return "unexpected-generated-owner"
+            }
+        )
+        try expect(migratedLegacy.rawValue == "existing-owner", "Legacy owner was replaced")
+        try expect(legacyGeneratorCalls == 0, "Legacy migration generated a new owner")
+        try expect(
+            legacyOnly.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "existing-owner",
+            "Legacy owner was not normalized"
+        )
+        try expect(
+            sharedFromLegacy.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "existing-owner",
+            "Legacy owner was not published to the App Group"
+        )
+
+        // A group-only owner is retained and mirrored for downgrade safety.
+        let emptyLegacy = try isolatedDefaults("empty-legacy")
+        let groupOnly = try isolatedDefaults("group-only")
+        groupOnly.set("  group-owner\n", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        var groupGeneratorCalls = 0
+        let migratedGroup = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: groupOnly,
+            legacyDefaults: emptyLegacy,
+            generateRawValue: {
+                groupGeneratorCalls += 1
+                return "unexpected-generated-owner"
+            }
+        )
+        try expect(migratedGroup.rawValue == "group-owner", "Group-only owner was replaced")
+        try expect(groupGeneratorCalls == 0, "Group-only migration generated a new owner")
+        try expect(
+            emptyLegacy.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "group-owner",
+            "Group owner was not mirrored to the legacy domain"
+        )
+        try expect(
+            groupOnly.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "group-owner",
+            "Group owner was not normalized"
+        )
+
+        // Extension consumers have a read-only API: they can observe the
+        // published owner, but an absent/invalid suite never mints or writes one.
+        try expect(
+            CokeOwnerIdentityResolver.publishedOwnerID(sharedDefaults: groupOnly) == migratedGroup,
+            "Consumer API did not return the published group owner"
+        )
+        try expect(
+            CokeOwnerIdentityResolver.publishedOwnerID(sharedDefaults: nil) == nil,
+            "Consumer API invented an owner without an App Group"
+        )
+        let unpublishedGroup = try isolatedDefaults("unpublished-group")
+        unpublishedGroup.set(" \n\t", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        try expect(
+            CokeOwnerIdentityResolver.publishedOwnerID(sharedDefaults: unpublishedGroup) == nil,
+            "Consumer API accepted an empty published owner"
+        )
+        try expect(
+            unpublishedGroup.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == " \n\t",
+            "Consumer API mutated unpublished owner state"
+        )
+
+        // A fresh install generates exactly once and converges on subsequent launches.
+        let freshLegacy = try isolatedDefaults("fresh-legacy")
+        let freshShared = try isolatedDefaults("fresh-shared")
+        var freshGeneratorCalls = 0
+        let generated = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: freshShared,
+            legacyDefaults: freshLegacy,
+            generateRawValue: {
+                freshGeneratorCalls += 1
+                return "  generated-owner\n"
+            }
+        )
+        let relaunched = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: freshShared,
+            legacyDefaults: freshLegacy,
+            generateRawValue: {
+                freshGeneratorCalls += 1
+                return "different-owner"
+            }
+        )
+        try expect(generated.rawValue == "generated-owner", "Generated owner was not normalized")
+        try expect(
+            freshLegacy.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "generated-owner",
+            "Generated owner was not persisted to the legacy domain"
+        )
+        try expect(
+            freshShared.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "generated-owner",
+            "Generated owner was not persisted to the App Group"
+        )
+        try expect(relaunched == generated, "Owner changed across identical relaunches")
+        try expect(freshGeneratorCalls == 1, "Fresh owner generator did not run exactly once")
+
+        // Equal values with formatting noise converge to one normalized value.
+        let equalLegacy = try isolatedDefaults("equal-legacy")
+        let equalShared = try isolatedDefaults("equal-shared")
+        equalLegacy.set(" equal-owner ", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        equalShared.set("\nequal-owner\t", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        let equalOwner = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: equalShared,
+            legacyDefaults: equalLegacy
+        )
+        try expect(equalOwner.rawValue == "equal-owner", "Equal owners did not normalize")
+        try expect(
+            equalLegacy.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "equal-owner"
+                && equalShared.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "equal-owner",
+            "Normalized owner was not mirrored to both domains"
+        )
+
+        // When the two valid values disagree, legacy wins because existing
+        // private CokeStore/outbox rows are already scoped by that identity.
+        let conflictLegacy = try isolatedDefaults("conflict-legacy")
+        let conflictShared = try isolatedDefaults("conflict-shared")
+        conflictLegacy.set("owner-with-data", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        conflictShared.set("orphan-group-owner", forKey: CokeOwnerIdentityResolver.defaultsKey)
+
+        let databaseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CokeOwnerMigrationCheck-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: databaseDirectory,
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: databaseDirectory) }
+        let store = try CokeStore(url: databaseDirectory.appendingPathComponent("coke.sqlite"))
+        let existingTodo = try await store.createUserTodo(
+            ownerUserID: CokeOwnerID(rawValue: "owner-with-data"),
+            title: "Preserve this owner-scoped row"
+        )
+
+        var conflictGeneratorCalls = 0
+        let resolvedConflict = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: conflictShared,
+            legacyDefaults: conflictLegacy,
+            generateRawValue: {
+                conflictGeneratorCalls += 1
+                return "unexpected-generated-owner"
+            }
+        )
+        let migratedSnapshot = try await store.snapshot(ownerUserID: resolvedConflict)
+        try expect(
+            resolvedConflict.rawValue == "owner-with-data",
+            "Conflicting group owner displaced the legacy data owner"
+        )
+        try expect(conflictGeneratorCalls == 0, "Owner conflict generated a third identity")
+        try expect(
+            conflictShared.string(forKey: CokeOwnerIdentityResolver.defaultsKey) == "owner-with-data",
+            "Conflicting group owner did not converge to the legacy authority"
+        )
+        try expect(
+            migratedSnapshot.userTodos.contains(where: { $0.id == existingTodo.id }),
+            "Existing owner-scoped data became invisible after defaults migration"
+        )
+
+        // Whitespace and non-string payloads are invalid rather than identities.
+        let invalidLegacy = try isolatedDefaults("invalid-legacy")
+        let invalidShared = try isolatedDefaults("invalid-shared")
+        invalidLegacy.set(42, forKey: CokeOwnerIdentityResolver.defaultsKey)
+        invalidShared.set(" \n\t", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        var invalidGeneratorCalls = 0
+        let recoveredInvalid = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: invalidShared,
+            legacyDefaults: invalidLegacy,
+            generateRawValue: {
+                invalidGeneratorCalls += 1
+                return "recovered-owner"
+            }
+        )
+        try expect(recoveredInvalid.rawValue == "recovered-owner", "Invalid owner payload was accepted")
+        try expect(invalidGeneratorCalls == 1, "Invalid owner state did not generate exactly once")
+
+        // App Group provisioning failures must keep the established main-app
+        // owner; they must never rotate existing private data to a new UUID.
+        let unavailableGroupLegacy = try isolatedDefaults("unavailable-group")
+        unavailableGroupLegacy.set("stable-private-owner", forKey: CokeOwnerIdentityResolver.defaultsKey)
+        var unavailableGeneratorCalls = 0
+        let unavailableGroupOwner = CokeOwnerIdentityResolver.resolveMainAppOwnerID(
+            sharedDefaults: nil,
+            legacyDefaults: unavailableGroupLegacy,
+            generateRawValue: {
+                unavailableGeneratorCalls += 1
+                return "unexpected-generated-owner"
+            }
+        )
+        try expect(
+            unavailableGroupOwner.rawValue == "stable-private-owner",
+            "Unavailable App Group rotated the established owner"
+        )
+        try expect(unavailableGeneratorCalls == 0, "Unavailable App Group generated a new owner")
     }
 
     private static func checkProactivePolicyDefaults() throws {
