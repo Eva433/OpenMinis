@@ -6,9 +6,7 @@ import UIKit
 
 private enum CokeTab: Hashable {
     case conversation
-    case todos
     case records
-    case calendar
 }
 
 extension Notification.Name {
@@ -708,6 +706,8 @@ struct CokeRootView: View {
     @State private var homeResolutionAttempt = 0
     @State private var consumedQuickActionTrigger = 0
     @State private var activeToolSheet: ToolSheet?
+    @State private var showListSheet = false
+    @State private var showAlarmListSheet = false
     @State private var showTerminal = false
     @State private var terminalInitCommand: String?
     @State private var waitsForOverlayDismissalBeforeQuickAction = false
@@ -718,29 +718,17 @@ struct CokeRootView: View {
                 mountedSessionID: mountedHomeSessionID,
                 resolutionError: homeResolutionError,
                 onRetryResolution: { homeResolutionAttempt += 1 },
-                onOpenSettings: { activeToolSheet = .settings }
+                onOpenList: { showListSheet = true }
             )
                 .tag(CokeTab.conversation)
                 .tabItem {
                     Label("对话", systemImage: "bubble.left.and.bubble.right")
                 }
 
-            CokeTodosView(appState: appState)
-                .tag(CokeTab.todos)
-                .tabItem {
-                    Label("Todos", systemImage: "checkmark.circle")
-                }
-
             CokeRecordsView(appState: appState)
                 .tag(CokeTab.records)
                 .tabItem {
                     Label("记录", systemImage: "note.text")
-                }
-
-            CokeCalendarView(appState: appState)
-                .tag(CokeTab.calendar)
-                .tabItem {
-                    Label("Calendar", systemImage: "calendar")
                 }
         }
         .onReceive(NotificationCenter.default.publisher(for: .newChatRequested)) { _ in
@@ -832,7 +820,8 @@ struct CokeRootView: View {
         }
         .onChange(of: deepLink.showAlarmList) { show in
             guard show else { return }
-            selectedTab = .calendar
+            showAlarmListSheet = true
+            selectedTab = .conversation
             deepLink.showAlarmList = false
         }
         .onChange(of: deepLink.showTerminal) { show in
@@ -901,7 +890,8 @@ struct CokeRootView: View {
                 }
             }
             if deepLink.showAlarmList {
-                selectedTab = .calendar
+                showAlarmListSheet = true
+                selectedTab = .conversation
                 deepLink.showAlarmList = false
             }
             if deepLink.showTerminal {
@@ -945,6 +935,17 @@ struct CokeRootView: View {
                 }
             }
         #endif
+        .sheet(isPresented: $showAlarmListSheet) {
+            AlarmListView()
+        }
+        .sheet(isPresented: $showListSheet) {
+            NavigationStack {
+                CokeTodosView(
+                    appState: appState,
+                    onOpenSettings: { activeToolSheet = .settings }
+                )
+            }
+        }
         .sheet(item: $activeToolSheet, onDismiss: {
             finishQuickActionOverlayDismissalIfNeeded()
         }) { sheet in
@@ -1100,7 +1101,7 @@ private struct CokeConversationHost: View {
     let mountedSessionID: String?
     let resolutionError: String?
     let onRetryResolution: () -> Void
-    let onOpenSettings: () -> Void
+    let onOpenList: () -> Void
 
     var body: some View {
         NavigationStack {
@@ -1130,12 +1131,12 @@ private struct CokeConversationHost: View {
             }
             .toolbar {
                 #if os(iOS)
-                ToolbarItem(placement: .topBarLeading) {
-                    settingsButton
+                ToolbarItem(placement: .topBarTrailing) {
+                    listButton
                 }
                 #else
                 ToolbarItem {
-                    settingsButton
+                    listButton
                 }
                 #endif
             }
@@ -1152,11 +1153,11 @@ private struct CokeConversationHost: View {
         }
     }
 
-    private var settingsButton: some View {
-        Button(action: onOpenSettings) {
-            Image(systemName: "gearshape")
+    private var listButton: some View {
+        Button(action: onOpenList) {
+            Text("List")
         }
-        .accessibilityLabel("设置")
+        .accessibilityLabel("打开List")
     }
 }
 
@@ -1164,7 +1165,10 @@ private struct CokeConversationHost: View {
 
 private struct CokeTodosView: View {
     @ObservedObject var appState: CokeAppState
+    let onOpenSettings: () -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var showsAddTodo = false
+    @State private var shouldOpenSettings = false
 
     private var visibleUserTodos: [CokeUserTodo] {
         appState.userTodos.filter { $0.status != .cancelled }
@@ -1177,7 +1181,7 @@ private struct CokeTodosView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("我要做") {
+                    Section("我要干") {
                     if visibleUserTodos.isEmpty {
                         CokeEmptyRow(text: "还没有待办")
                     } else {
@@ -1192,7 +1196,7 @@ private struct CokeTodosView: View {
                     }
                 }
 
-                Section("Coke 要做") {
+                    Section("Coke 要做") {
                     if visibleCokeTodos.isEmpty {
                         CokeEmptyRow(text: "Coke 暂时没有在执行的事")
                     } else {
@@ -1210,8 +1214,22 @@ private struct CokeTodosView: View {
                 }
             }
             .listStyle(.automatic)
-            .navigationTitle("Todos")
+            .navigationTitle("List")
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("返回") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button("设置") {
+                            shouldOpenSettings = true
+                            dismiss()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("设置")
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         showsAddTodo = true
@@ -1232,6 +1250,12 @@ private struct CokeTodosView: View {
             .onReceive(NotificationCenter.default.publisher(for: .dismissAllImmersivePresentations)) { note in
                 guard note.userInfo?["includeSheets"] as? Bool == true else { return }
                 showsAddTodo = false
+            }
+            .onDisappear {
+                if shouldOpenSettings {
+                    shouldOpenSettings = false
+                    onOpenSettings()
+                }
             }
         }
     }
