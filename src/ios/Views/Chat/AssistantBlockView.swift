@@ -1,9 +1,25 @@
 import SwiftUI
 import Combine
 
+// MARK: - Assistant presentation policy
+
+private struct ChatShowsOperationalBlocksKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Whether assistant runtime details (thinking, tools, and status rows) are
+    /// rendered. The default preserves the legacy OpenMinis presentation.
+    var chatShowsOperationalBlocks: Bool {
+        get { self[ChatShowsOperationalBlocksKey.self] }
+        set { self[ChatShowsOperationalBlocksKey.self] = newValue }
+    }
+}
+
 // MARK: - Assistant Block View (individual block — isolated invalidation)
 
 struct AssistantBlockView: View {
+    @Environment(\.chatShowsOperationalBlocks) private var showsOperationalBlocks
     @ObservedObject var block: AssistantBlock
     @ObservedObject var message: ChatMessage
     let isActiveMessage: Bool
@@ -21,7 +37,23 @@ struct AssistantBlockView: View {
     @Binding var detailBlock: AssistantBlock?
     private var isHighlighted: Bool { highlightedBlockId == block.id }
 
+    @ViewBuilder
     var body: some View {
+        // Text remains ordinary conversation content. Every other block kind is
+        // operational presentation and can be suppressed without touching the
+        // message/runtime history that produced it.
+        if showsOperationalBlocks || isOrdinaryTextBlock {
+            blockContent
+        }
+    }
+
+    private var isOrdinaryTextBlock: Bool {
+        if case .text = block.kind { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private var blockContent: some View {
         switch block.kind {
         case .text:
             if !block.content.isEmpty {
@@ -399,7 +431,8 @@ struct ToolCapsuleView: View {
                 // (blockId) and whether the Re-run branch is shown (isProcessing).
                 EquatableMenuGate(key: ToolMenuKey(
                     blockId: block.id,
-                    isProcessing: vm.isProcessing
+                    isProcessing: vm.isProcessing,
+                    mutationBarrierActive: vm.conversationMutationBarrierActive
                 )) {
                     // [T-ios-tool-bubble-longpress-menu]
                     Button {
@@ -413,7 +446,7 @@ struct ToolCapsuleView: View {
                     // and confuse downstream state — hide both the divider and
                     // the button as a group so the menu doesn't leave a
                     // trailing separator with nothing under it.
-                    if !vm.isProcessing {
+                    if !vm.isProcessing && !vm.conversationMutationBarrierActive {
                         Divider()
                         Button(role: .destructive) {
                             // Re-run the whole assistant turn that owns this
@@ -547,9 +580,11 @@ extension Notification.Name {
 /// to a preceding-user-message truncation automatically.
 struct RerunFromToolBlockListener: ViewModifier {
     let vm: AIChatViewModel
+    let allowsHistoryRewrite: Bool
 
     func body(content: Content) -> some View {
         content.onReceive(NotificationCenter.default.publisher(for: .rerunFromToolBlock)) { note in
+            guard allowsHistoryRewrite else { return }
             guard let blockId = note.userInfo?["blockId"] as? UUID else { return }
             vm.retryFromToolBlock(blockId: blockId)
             vm.forceScrollToBottom.send()
@@ -563,16 +598,18 @@ struct RerunFromToolBlockListener: ViewModifier {
 /// trips the "compiler unable to type-check this expression in reasonable
 /// time" diagnostic.
 /// Listens for `.dismissAllImmersivePresentations` and calls the host
-/// view's clear method. Extracted into its own modifier so AIChatView's
+/// view's clear method. `includeSheets` is an opt-in used by Home-screen
+/// Quick Actions; existing share/WebApp callers retain full-cover-only
+/// behavior. Extracted into its own modifier so AIChatView's
 /// body type stays demangleable — adding the onReceive directly to body
 /// trips the Swift type-checker timeout (same class of issue as the
 /// 2026-04-17 inputBar / 2026-05-24 attachmentMenu blow-ups).
 struct DismissImmersiveCoversListener: ViewModifier {
-    let onDismiss: () -> Void
+    let onDismiss: (Bool) -> Void
 
     func body(content: Content) -> some View {
-        content.onReceive(NotificationCenter.default.publisher(for: .dismissAllImmersivePresentations)) { _ in
-            onDismiss()
+        content.onReceive(NotificationCenter.default.publisher(for: .dismissAllImmersivePresentations)) { note in
+            onDismiss(note.userInfo?["includeSheets"] as? Bool == true)
         }
     }
 }

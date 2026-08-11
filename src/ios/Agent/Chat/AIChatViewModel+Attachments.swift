@@ -384,6 +384,7 @@ extension AIChatViewModel {
             do {
                 try fm.copyItem(at: attachment.cacheURL, to: destURL)
             } catch {
+                try? fm.removeItem(at: destURL)
                 logger.error("📎[QUEUE-DRAIN]   FAILED to copy \(attachment.cacheURL.lastPathComponent) → \(destURL.path): \(error.localizedDescription)")
                 continue
             }

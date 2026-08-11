@@ -507,6 +507,12 @@ extension AIChatViewModel {
     }
 
     func clearChat() {
+        guard !isProcessing,
+              !isCompacting,
+              !conversationMutationBarrierActive else {
+            logger.warning("[Persist] clear-chat blocked by active settlement/durability barrier")
+            return
+        }
         messages.removeAll()
         agentHistory.removeAll()
         toolSnapshots.removeAll()

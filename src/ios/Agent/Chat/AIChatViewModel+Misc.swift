@@ -61,7 +61,9 @@ extension AIChatViewModel {
     /// The message immediately appears in the chat with a dashed border (isQueued=true).
     func enqueuePrompt() {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !attachments.isEmpty, isProcessing else { return }
+        guard !text.isEmpty || !attachments.isEmpty,
+              isProcessing,
+              !conversationMutationBarrierActive else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let pendingAttachments = attachments
         let prompt = QueuedPrompt(text: text, attachments: pendingAttachments)
@@ -84,12 +86,14 @@ extension AIChatViewModel {
 
     /// Remove a queued prompt by ID and its corresponding chat message.
     func removeQueuedPrompt(id: UUID) {
+        guard !conversationMutationBarrierActive else { return }
         promptQueue.removeAll { $0.id == id }
         messages.removeAll { $0.queuedPromptId == id }
     }
 
     /// Withdraw a queued message from the chat before it gets injected into the agent loop.
     func withdrawQueuedMessage(_ messageId: UUID) {
+        guard !conversationMutationBarrierActive else { return }
         guard let msg = messages.first(where: { $0.id == messageId }), msg.isQueued,
               let promptId = msg.queuedPromptId else { return }
         promptQueue.removeAll { $0.id == promptId }

@@ -43,6 +43,10 @@ extension AIChatViewModel {
 
     /// Compact then send the pending message.
     func compactAndSend() {
+        guard !conversationMutationBarrierActive else {
+            logger.warning("[Compact] compact-and-send blocked by settlement/durability barrier")
+            return
+        }
         showCompactBeforeSendPrompt = false
         let text = pendingSendText ?? ""
         let atts = pendingSendAttachments
@@ -50,7 +54,11 @@ extension AIChatViewModel {
         pendingSendAttachments = []
 
         // Show the message as queued immediately
-        let queuedPrompt = QueuedPrompt(text: text, attachments: atts)
+        let queuedPrompt = QueuedPrompt(
+            text: text,
+            attachments: atts,
+            restoresToComposerOnCancellation: !isExternalPayloadDispatch
+        )
         promptQueue.append(queuedPrompt)
         let chatMsg = ChatMessage(role: .user, content: text, isQueued: true)
         chatMsg.queuedPromptId = queuedPrompt.id
@@ -205,6 +213,10 @@ extension AIChatViewModel {
     /// mutated. The kept tail (live anchor for the next turn) is whatever the
     /// user types next — there is no "auto-keep last N user turns" magic.
     func compactAll() {
+        guard !conversationMutationBarrierActive else {
+            logger.warning("[Compact] compact-all blocked by settlement/durability barrier")
+            return
+        }
         guard !isProcessing else {
             appendSystemInfo("Cannot compact while processing.", icon: "arrow.down.right.and.arrow.up.left")
             return
@@ -399,6 +411,10 @@ extension AIChatViewModel {
     @MainActor
     func revertCompact() async {
         guard let sessionId else { return }
+        guard !conversationMutationBarrierActive else {
+            logger.warning("[Compact] revert blocked by settlement/durability barrier")
+            return
+        }
         guard !isProcessing else {
             logger.info("[Compact] revert refused: session is processing")
             appendSystemInfo("Cannot revert compact while a response is in progress.", icon: "arrow.uturn.backward")
@@ -454,6 +470,10 @@ extension AIChatViewModel {
     ///   handoff is needed.
     func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,
                         allowDuringProcessing: Bool = false) async {
+        guard !conversationMutationBarrierActive else {
+            logger.warning("[Compact] compact-before blocked by settlement/durability barrier")
+            return
+        }
         guard allowDuringProcessing || !isProcessing else {
             logger.info("[Compact] Cannot compact while processing")
             appendSystemInfo("Cannot compact while processing.", icon: "arrow.down.right.and.arrow.up.left")

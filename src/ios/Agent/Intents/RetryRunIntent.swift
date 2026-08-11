@@ -28,6 +28,19 @@ struct RetryRunIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<SendPromptResult> & ProvidesDialog {
         BackgroundKeepAliveManager.shared.setup()
 
+        guard CokeHomeConversation.allowsHistoryRewrite else {
+            let homeID = CokeHomeConversation.persistedSessionID ?? session.id
+            return .result(
+                value: SendPromptResult(
+                    sessionId: homeID,
+                    modelName: "N/A",
+                    status: "Unsupported",
+                    isNewSession: false
+                ),
+                dialog: "Coke Home history cannot be rewritten yet. Send a new message instead."
+            )
+        }
+
         // [T-shortcuts-eager-keepalive] Arm keep-alive BEFORE any await so
         // iOS doesn't suspend the AppIntent-woken process before the normal
         // setActive path (buried behind vm.send() → currentTask → await
@@ -128,18 +141,48 @@ struct RetryRunIntent: AppIntent {
         // Convert intent files to InputAttachments for replacement (if provided)
         var replacementAttachments: [InputAttachment]? = nil
         if let intentFiles = files, !intentFiles.isEmpty {
-            // Stage files via the VM's cache, then detach them for retryFromMessage
-            let countBefore = vm.attachments.count
-            for file in intentFiles {
-                let name = SendPromptIntent.resolvedFileName(for: file)
-                vm.addDataAttachment(data: file.data, fileName: name)
+            do {
+                replacementAttachments = try CokeExternalAttachmentStager.stage(
+                    intentFiles.map { file in
+                        let name = SendPromptIntent.resolvedFileName(for: file)
+                        return CokeExternalAttachmentPayload(
+                            data: file.data,
+                            fileName: name,
+                            sourceDescription: name
+                        )
+                    },
+                    on: vm
+                )
+            } catch {
+                ShortcutRunTracker.markCompleted(
+                    recordId: pendingId,
+                    reason: "attachments.invalid"
+                )
+                if eagerResult.armed {
+                    SessionActivityTracker.shared.setInactive(
+                        session.id,
+                        source: "RetryRunIntent.eager.invalidAttachments"
+                    )
+                }
+                throw error
             }
-            replacementAttachments = Array(vm.attachments.dropFirst(countBefore))
-            vm.attachments.removeSubrange(countBefore...)
         }
 
         // Retry from that message (replacement attachments override the original ones)
         vm.retryFromMessage(targetMessage.id, replacementAttachments: replacementAttachments)
+        guard vm.isProcessing else {
+            if let replacementAttachments {
+                AIChatViewModel.cleanupAttachmentFiles(replacementAttachments)
+            }
+            ShortcutRunTracker.markCompleted(recordId: pendingId, reason: "dispatch.failed")
+            if eagerResult.armed {
+                SessionActivityTracker.shared.setInactive(
+                    session.id,
+                    source: "RetryRunIntent.eager.dispatchFailed"
+                )
+            }
+            throw CokeHomeConversationError.sendRejected
+        }
 
         let sid = vm.sessionId ?? session.id
 

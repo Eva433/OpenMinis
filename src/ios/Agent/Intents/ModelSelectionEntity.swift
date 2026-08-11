@@ -1,6 +1,17 @@
 import AppIntents
 import Foundation
 
+enum ModelSelectionResolutionError: LocalizedError {
+    case unavailable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(let name):
+            return "The selected model or model group “\(name)” is no longer available. Choose another model and try again."
+        }
+    }
+}
+
 /// Represents a selectable model target in Shortcuts:
 /// either a ModelGroup (e.g. "Agent Loop") or a specific ModelEntry (e.g. "claude-opus-4-5").
 struct ModelSelectionEntity: AppEntity {
@@ -41,19 +52,41 @@ struct ModelSelectionEntity: AppEntity {
         case .group:
             let groupId = String(id.dropFirst("group:".count))
             guard let group = store.group(for: groupId),
-                  let firstMemberId = group.memberEntryIds.first else { return nil }
+                  let resolvedEntryId = ModelGroupRouter.resolve(
+                    group: group,
+                    sessionId: sessionId,
+                    store: store
+                  ) else { return nil }
             return SessionModelBinding(
                 sessionId: sessionId,
-                primarySource: .group(groupId: groupId, resolvedEntryId: firstMemberId)
+                primarySource: .group(
+                    groupId: groupId,
+                    resolvedEntryId: resolvedEntryId
+                )
             )
         case .entry:
             let compositeKey = String(id.dropFirst("entry:".count))
-            guard let entry = store.entry(for: compositeKey) else { return nil }
+            guard let entry = store.entry(for: compositeKey),
+                  !entry.isHidden,
+                  let instance = store.instance(for: entry.providerInstanceId),
+                  instance.isEnabled,
+                  instance.hasAnyCredential else { return nil }
             return SessionModelBinding(
                 sessionId: sessionId,
                 primarySource: .directEntry(modelEntryId: entry.id, compositeKey: entry.compositeKey)
             )
         }
+    }
+
+    @MainActor
+    func validatedSessionModelBinding(
+        sessionId: String,
+        store: ProviderConfigStore
+    ) throws -> SessionModelBinding {
+        guard let binding = toSessionModelBinding(sessionId: sessionId, store: store) else {
+            throw ModelSelectionResolutionError.unavailable(displayName)
+        }
+        return binding
     }
 }
 

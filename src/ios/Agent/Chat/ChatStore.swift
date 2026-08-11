@@ -349,6 +349,125 @@ struct RawMessage: Identifiable, Codable, Hashable {
     }
 }
 
+// MARK: - Coke projection outbox
+
+enum ChatStoreCokeProjectionDirective: Equatable, Sendable {
+    case none
+    case record
+    case userTodo(title: String)
+    /// Compatibility for rows enqueued before directive snapshots existed.
+    /// Coke drains these through its permanently versioned v1 parser.
+    case legacyParseV1
+
+    var storedKind: String {
+        switch self {
+        case .none: return "none"
+        case .record: return "record"
+        case .userTodo: return "user_todo"
+        case .legacyParseV1: return "legacy_parse_v1"
+        }
+    }
+
+    var storedTitle: String? {
+        guard case .userTodo(let title) = self else { return nil }
+        return title
+    }
+
+    init?(storedKind: String, storedTitle: String?) {
+        switch storedKind {
+        case "none": self = .none
+        case "record": self = .record
+        case "user_todo":
+            guard let storedTitle, !storedTitle.isEmpty else { return nil }
+            self = .userTodo(title: storedTitle)
+        case "legacy_parse_v1": self = .legacyParseV1
+        default: return nil
+        }
+    }
+}
+
+/// Trusted projection metadata captured before a user message crosses into the
+/// ChatStore actor. The owner is persisted with the message rather than looked
+/// up later, so a delayed/recovered drain can never project into whichever
+/// account happens to be active at that later time.
+struct ChatStoreCokeProjectionRequest: Equatable, Sendable {
+    static let currentPolicyVersion = 1
+
+    let ownerUserID: String
+    let verbatimText: String
+    let attachmentStorageKeys: [String]
+    let directive: ChatStoreCokeProjectionDirective
+    let policyVersion: Int
+
+    init(
+        ownerUserID: String,
+        verbatimText: String,
+        attachmentStorageKeys: [String],
+        directive: ChatStoreCokeProjectionDirective,
+        policyVersion: Int = ChatStoreCokeProjectionRequest.currentPolicyVersion
+    ) {
+        self.ownerUserID = ownerUserID
+        self.verbatimText = verbatimText
+        self.attachmentStorageKeys = attachmentStorageKeys
+        self.directive = directive
+        self.policyVersion = policyVersion
+    }
+}
+
+/// A durable, owner-scoped outbox row ready to be applied idempotently to the
+/// separate Coke database. Cross-database atomicity is deliberately avoided:
+/// ChatStore commits this row with the canonical message, and the consumer
+/// acknowledges it only after CokeStore has committed its own transaction.
+struct ChatStoreCokeProjectionOutboxItem: Equatable, Sendable {
+    let messageID: String
+    let ownerUserID: String
+    let sessionID: String
+    let verbatimText: String
+    let attachmentStorageKeys: [String]
+    let messageCreatedAt: Date
+    let directive: ChatStoreCokeProjectionDirective
+    let policyVersion: Int
+}
+
+/// Stable keyset position in the owner-scoped outbox ordering. A drain keeps
+/// this cursor in memory so rows that fail projection are retried on the next
+/// drain, but cannot trap the current drain on its first page.
+struct ChatStoreCokeProjectionOutboxCursor: Equatable, Sendable {
+    let enqueuedAt: TimeInterval
+    let messageID: String
+}
+
+struct ChatStoreCokeProjectionOutboxPage: Equatable, Sendable {
+    let items: [ChatStoreCokeProjectionOutboxItem]
+    /// Last raw row inspected, including a corrupt row skipped during decode.
+    let nextCursor: ChatStoreCokeProjectionOutboxCursor?
+    /// True only after SQLite reported that no later row exists.
+    let reachedEnd: Bool
+}
+
+enum ChatStoreWriteError: Error, LocalizedError, Sendable {
+    case databaseUnavailable
+    case rejectedMessage(String)
+    case invalidCokeProjection(String)
+    case corruptCokeProjection(messageID: String)
+    case sqlite(operation: String, code: Int32, message: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .databaseUnavailable:
+            return "Chat database is unavailable"
+        case .rejectedMessage(let reason):
+            return "Chat message was not persisted: \(reason)"
+        case .invalidCokeProjection(let reason):
+            return "Invalid Coke projection: \(reason)"
+        case .corruptCokeProjection(let messageID):
+            return "Corrupt Coke projection outbox row for message \(messageID)"
+        case .sqlite(let operation, let code, let message):
+            return "Chat database \(operation) failed (\(code)): \(message)"
+        }
+    }
+}
+
 // MARK: - ChatStore Actor
 
 /// Persistent store for chat sessions, messages, and media files.
@@ -752,6 +871,51 @@ actor ChatStore {
             )
         """)
         exec("CREATE INDEX IF NOT EXISTS idx_webapp_shortcuts_created ON webapp_shortcuts(created_at DESC)")
+
+        // Coke lives in a separate owner-scoped database, so projecting a
+        // canonical chat message cannot share one SQLite transaction with the
+        // downstream Todo/Record rows. This durable outbox closes the crash
+        // window without pretending the two databases are atomic: a relevant
+        // user message and its exact projection payload land together here;
+        // CokeStore applies that payload idempotently and then deletes the row.
+        exec("""
+            CREATE TABLE IF NOT EXISTS coke_projection_outbox (
+                message_id                     TEXT PRIMARY KEY,
+                owner_user_id                  TEXT NOT NULL CHECK(length(trim(owner_user_id)) > 0),
+                session_id                     TEXT NOT NULL CHECK(length(trim(session_id)) > 0),
+                verbatim_text                  TEXT NOT NULL,
+                attachment_storage_keys_json   TEXT NOT NULL,
+                message_created_at             REAL NOT NULL,
+                enqueued_at                    REAL NOT NULL,
+                projection_policy_version      INTEGER NOT NULL DEFAULT 1,
+                directive_kind                 TEXT NOT NULL DEFAULT 'legacy_parse_v1'
+                    CHECK(directive_kind IN ('none', 'record', 'user_todo', 'legacy_parse_v1')),
+                directive_title                TEXT
+            )
+        """)
+        // Existing Phase-0 development databases can contain pending rows from
+        // before enqueue-time intent snapshots. Mark those rows explicitly as
+        // legacy v1 so replay retains the original parser semantics rather than
+        // silently treating a command as ordinary chat.
+        addColumnIfMissing(
+            table: "coke_projection_outbox",
+            column: "projection_policy_version",
+            definition: "INTEGER NOT NULL DEFAULT 1"
+        )
+        addColumnIfMissing(
+            table: "coke_projection_outbox",
+            column: "directive_kind",
+            definition: "TEXT NOT NULL DEFAULT 'legacy_parse_v1'"
+        )
+        addColumnIfMissing(
+            table: "coke_projection_outbox",
+            column: "directive_title",
+            definition: "TEXT"
+        )
+        exec("""
+            CREATE INDEX IF NOT EXISTS idx_coke_projection_outbox_owner_created
+            ON coke_projection_outbox(owner_user_id, enqueued_at, message_id)
+        """)
     }
 
     private func exec(_ sql: String) {
@@ -762,6 +926,38 @@ actor ChatStore {
             logger.error("SQL error: \(msg)")
             sqlite3_free(errMsg)
         }
+    }
+
+    /// Throwing SQL primitive used by writes whose caller must know whether a
+    /// commit really happened. Legacy mutation APIs remain source-compatible
+    /// and keep their log-only behavior; the confirmed message/outbox path
+    /// below opts into this stricter contract.
+    private func executeChecked(_ sql: String, operation: String) throws {
+        guard let db else { throw ChatStoreWriteError.databaseUnavailable }
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        let result = sqlite3_exec(db, sql, nil, nil, &errorMessage)
+        guard result == SQLITE_OK else {
+            let message = errorMessage.map { String(cString: $0) }
+                ?? String(cString: sqlite3_errmsg(db))
+            if let errorMessage { sqlite3_free(errorMessage) }
+            throw ChatStoreWriteError.sqlite(
+                operation: operation,
+                code: result,
+                message: message
+            )
+        }
+    }
+
+    private func sqliteWriteError(
+        operation: String,
+        code: Int32,
+        database: OpaquePointer
+    ) -> ChatStoreWriteError {
+        ChatStoreWriteError.sqlite(
+            operation: operation,
+            code: code,
+            message: String(cString: sqlite3_errmsg(database))
+        )
     }
 
     /// Returns true if `column` exists on `table`. Uses `PRAGMA table_info`.
@@ -1000,6 +1196,10 @@ actor ChatStore {
         // clocking ~1100ms — 20× slower than the indexed subqueries here.
         let asstMask = Self.partFlagHasText | Self.partFlagHasToolUse   // 3
         let userMask = Self.partFlagHasText                            // 1
+        // Deliberately limit decoded results in Swift rather than SQL. A
+        // preserved malformed row is skipped below; an SQL LIMIT would let one
+        // or more poison rows consume the window and permanently hide healthy
+        // rows ordered after them.
         let sql = """
             SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at, s.category,
                    (SELECT m.parts_json FROM messages m
@@ -1626,33 +1826,84 @@ actor ChatStore {
         return count
     }
 
-    func getSession(_ id: String) -> ChatSession? {
+    /// Checked Session lookup for ownership/readiness decisions. `nil` means
+    /// SQLite definitively returned no row; database, prepare, bind, step, and
+    /// row-decode failures throw instead of masquerading as absence.
+    func getSessionChecked(_ id: String) throws -> ChatSession? {
+        guard let db else { throw ChatStoreWriteError.databaseUnavailable }
         let sql = "SELECT id, title, model_id, created_at, updated_at, category, source, pinned_at FROM sessions WHERE id = ?"
         var stmt: OpaquePointer?
-        var session: ChatSession?
-
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, nil)
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                let title = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
-                let modelId = String(cString: sqlite3_column_text(stmt, 2))
-                let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
-                let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
-                let category = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
-                let source = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
-                let pinnedAt: Date? = sqlite3_column_type(stmt, 7) != SQLITE_NULL
-                    ? Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7)) : nil
-
-                session = ChatSession(
-                    id: id, title: title, category: category, modelId: modelId,
-                    createdAt: createdAt, updatedAt: updatedAt, source: source,
-                    pinnedAt: pinnedAt
-                )
-            }
+        let prepareResult = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepareResult == SQLITE_OK else {
+            throw sqliteWriteError(
+                operation: "prepare checked session read",
+                code: prepareResult,
+                database: db
+            )
         }
-        sqlite3_finalize(stmt)
+        defer { sqlite3_finalize(stmt) }
 
-        return session
+        let bindResult = sqlite3_bind_text(
+            stmt,
+            1,
+            (id as NSString).utf8String,
+            -1,
+            nil
+        )
+        guard bindResult == SQLITE_OK else {
+            throw sqliteWriteError(
+                operation: "bind checked session read",
+                code: bindResult,
+                database: db
+            )
+        }
+
+        let stepResult = sqlite3_step(stmt)
+        guard stepResult != SQLITE_DONE else { return nil }
+        guard stepResult == SQLITE_ROW else {
+            throw sqliteWriteError(
+                operation: "step checked session read",
+                code: stepResult,
+                database: db
+            )
+        }
+        guard let modelIDText = sqlite3_column_text(stmt, 2) else {
+            throw ChatStoreWriteError.sqlite(
+                operation: "decode checked session read",
+                code: SQLITE_CORRUPT,
+                message: "session \(id) has a null model_id"
+            )
+        }
+
+        let title = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+        let modelID = String(cString: modelIDText)
+        let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+        let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+        let category = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
+        let source = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
+        let pinnedAt: Date? = sqlite3_column_type(stmt, 7) != SQLITE_NULL
+            ? Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7)) : nil
+        return ChatSession(
+            id: id,
+            title: title,
+            category: category,
+            modelId: modelID,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            source: source,
+            pinnedAt: pinnedAt
+        )
+    }
+
+    /// Legacy optional lookup retained for callers where absence and a read
+    /// failure have historically shared the same best-effort behavior.
+    func getSession(_ id: String) -> ChatSession? {
+        do {
+            return try getSessionChecked(id)
+        } catch {
+            logger.error("getSession failed id=\(id.prefix(8)): \(error.localizedDescription)")
+            return nil
+        }
     }
 
     func updateSessionModelId(_ id: String, modelId: String) {
@@ -1906,6 +2157,279 @@ actor ChatStore {
 
     // MARK: - Message CRUD
 
+    /// Persist one canonical message with confirmed/throwing semantics. When a
+    /// Coke projection is supplied, its owner and exact source payload are
+    /// inserted into ChatStore's durable outbox in the SAME transaction as the
+    /// message. The separate Coke database is intentionally not touched here.
+    ///
+    /// A crash after this commit but before downstream projection leaves an
+    /// outbox row for launch recovery. A crash after CokeStore commits but
+    /// before acknowledgement replays the row, which is safe because Coke uses
+    /// the canonical message ID as its idempotency key.
+    @discardableResult
+    func appendMessageConfirmed(
+        _ message: RawMessage,
+        cokeProjection: ChatStoreCokeProjectionRequest? = nil
+    ) throws -> String {
+        guard let id = try appendMessagesConfirmed(
+            [message],
+            cokeProjectionForLastMessage: cokeProjection
+        ).first else {
+            throw ChatStoreWriteError.rejectedMessage("empty confirmed message batch")
+        }
+        return id
+    }
+
+    /// Persist a protocol-linked batch of canonical messages with confirmed,
+    /// all-or-nothing semantics. When supplied, the Coke projection belongs to
+    /// the LAST message and is inserted into the durable outbox in the SAME
+    /// transaction. This is used for pairs that must never be torn apart on
+    /// disk, such as assistant(tool_use) + user(tool_result), and the internal
+    /// assistant bridge + queued user turn.
+    ///
+    /// All messages must belong to one session. IDs are returned in input order
+    /// only after the SQLite commit succeeds.
+    @discardableResult
+    func appendMessagesConfirmed(
+        _ messages: [RawMessage],
+        cokeProjectionForLastMessage cokeProjection: ChatStoreCokeProjectionRequest? = nil
+    ) throws -> [String] {
+        guard let db else { throw ChatStoreWriteError.databaseUnavailable }
+        guard let firstMessage = messages.first else {
+            throw ChatStoreWriteError.rejectedMessage("empty confirmed message batch")
+        }
+        guard messages.allSatisfy({ $0.sessionId == firstMessage.sessionId }) else {
+            throw ChatStoreWriteError.rejectedMessage("confirmed batch spans multiple sessions")
+        }
+
+        for message in messages where message.role == .assistant {
+            let hasContent = message.parts.contains { part in
+                switch part {
+                case .text(let text): return !text.isEmpty
+                case .toolUse, .toolResult, .mediaRef: return true
+                }
+            }
+            guard hasContent else {
+                throw ChatStoreWriteError.rejectedMessage("empty assistant message")
+            }
+        }
+
+        if let cokeProjection {
+            guard messages.last?.role == .user else {
+                throw ChatStoreWriteError.invalidCokeProjection("only a final user message is projectable")
+            }
+            let normalizedOwner = cokeProjection.ownerUserID
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalizedOwner.isEmpty else {
+                throw ChatStoreWriteError.invalidCokeProjection("ownerUserId is empty")
+            }
+            guard normalizedOwner == cokeProjection.ownerUserID else {
+                throw ChatStoreWriteError.invalidCokeProjection("ownerUserId contains surrounding whitespace")
+            }
+            guard !cokeProjection.verbatimText.isEmpty || !cokeProjection.attachmentStorageKeys.isEmpty else {
+                throw ChatStoreWriteError.invalidCokeProjection("message has no user-authored content")
+            }
+            guard cokeProjection.policyVersion == ChatStoreCokeProjectionRequest.currentPolicyVersion else {
+                throw ChatStoreWriteError.invalidCokeProjection("unsupported projection policy version")
+            }
+            guard cokeProjection.directive != .legacyParseV1 else {
+                throw ChatStoreWriteError.invalidCokeProjection("legacy parser marker is replay-only")
+            }
+            if case .userTodo(let title) = cokeProjection.directive {
+                let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !normalizedTitle.isEmpty, normalizedTitle == title else {
+                    throw ChatStoreWriteError.invalidCokeProjection("Todo directive title is invalid")
+                }
+            }
+        }
+
+        let preparedMessages: [(message: RawMessage, partsJSON: String, usageJSON: String?)] = try messages.map { message in
+            let partsJSON: String
+            do {
+                let data = try JSONEncoder().encode(message.parts)
+                guard let encoded = String(data: data, encoding: .utf8) else {
+                    throw ChatStoreWriteError.rejectedMessage("parts JSON is not UTF-8")
+                }
+                partsJSON = encoded
+            } catch let error as ChatStoreWriteError {
+                throw error
+            } catch {
+                throw ChatStoreWriteError.rejectedMessage("parts encoding failed: \(error.localizedDescription)")
+            }
+
+            let usageJSON: String?
+            if let usage = message.tokenUsage {
+                do {
+                    let data = try JSONEncoder().encode(usage)
+                    guard let encoded = String(data: data, encoding: .utf8) else {
+                        throw ChatStoreWriteError.rejectedMessage("token usage JSON is not UTF-8")
+                    }
+                    usageJSON = encoded
+                } catch let error as ChatStoreWriteError {
+                    throw error
+                } catch {
+                    throw ChatStoreWriteError.rejectedMessage("token usage encoding failed: \(error.localizedDescription)")
+                }
+            } else {
+                usageJSON = nil
+            }
+
+            return (message, partsJSON, usageJSON)
+        }
+
+        let attachmentKeysJSON: String?
+        if let cokeProjection {
+            do {
+                let data = try JSONEncoder().encode(cokeProjection.attachmentStorageKeys)
+                guard let encoded = String(data: data, encoding: .utf8) else {
+                    throw ChatStoreWriteError.invalidCokeProjection("attachment keys JSON is not UTF-8")
+                }
+                attachmentKeysJSON = encoded
+            } catch let error as ChatStoreWriteError {
+                throw error
+            } catch {
+                throw ChatStoreWriteError.invalidCokeProjection(
+                    "attachment keys encoding failed: \(error.localizedDescription)"
+                )
+            }
+        } else {
+            attachmentKeysJSON = nil
+        }
+
+        var transactionStarted = false
+        do {
+            try executeChecked("BEGIN IMMEDIATE TRANSACTION", operation: "begin confirmed message transaction")
+            transactionStarted = true
+
+            let messageSQL = """
+                INSERT INTO messages
+                    (id, session_id, role, parts_json, created_at, token_usage,
+                     sort_order, reasoning_content, stream_interrupt_count,
+                     updated_at, error_info, part_flags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+            var messageStatement: OpaquePointer?
+            let prepareMessage = sqlite3_prepare_v2(db, messageSQL, -1, &messageStatement, nil)
+            guard prepareMessage == SQLITE_OK else {
+                throw sqliteWriteError(
+                    operation: "prepare confirmed message insert",
+                    code: prepareMessage,
+                    database: db
+                )
+            }
+            defer { sqlite3_finalize(messageStatement) }
+
+            var sortOrder = nextSortOrder(sessionId: firstMessage.sessionId)
+            for prepared in preparedMessages {
+                let message = prepared.message
+                sqlite3_reset(messageStatement)
+                sqlite3_clear_bindings(messageStatement)
+                sqlite3_bind_text(messageStatement, 1, (message.id as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(messageStatement, 2, (message.sessionId as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(messageStatement, 3, (message.role.rawValue as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(messageStatement, 4, (prepared.partsJSON as NSString).utf8String, -1, nil)
+                sqlite3_bind_double(messageStatement, 5, message.createdAt.timeIntervalSince1970)
+                bindOptionalText(messageStatement, index: 6, value: prepared.usageJSON)
+                sqlite3_bind_int64(messageStatement, 7, Int64(sortOrder))
+                bindOptionalText(messageStatement, index: 8, value: message.reasoningContent)
+                sqlite3_bind_int64(messageStatement, 9, Int64(message.streamInterruptCount))
+                sqlite3_bind_double(messageStatement, 10, message.createdAt.timeIntervalSince1970)
+                bindOptionalText(messageStatement, index: 11, value: message.errorInfo)
+                sqlite3_bind_int64(messageStatement, 12, Int64(Self.partFlags(for: message.parts)))
+
+                let messageStep = sqlite3_step(messageStatement)
+                guard messageStep == SQLITE_DONE else {
+                    throw sqliteWriteError(
+                        operation: "insert confirmed message \(message.id)",
+                        code: messageStep,
+                        database: db
+                    )
+                }
+                sortOrder += 1
+            }
+
+            if let cokeProjection, let attachmentKeysJSON {
+                guard let projectedMessage = messages.last else {
+                    throw ChatStoreWriteError.rejectedMessage("missing final projected message")
+                }
+                let outboxSQL = """
+                    INSERT INTO coke_projection_outbox
+                        (message_id, owner_user_id, session_id, verbatim_text,
+                         attachment_storage_keys_json, message_created_at, enqueued_at,
+                         projection_policy_version, directive_kind, directive_title)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """
+                var outboxStatement: OpaquePointer?
+                let prepareOutbox = sqlite3_prepare_v2(db, outboxSQL, -1, &outboxStatement, nil)
+                guard prepareOutbox == SQLITE_OK else {
+                    throw sqliteWriteError(
+                        operation: "prepare Coke projection outbox insert",
+                        code: prepareOutbox,
+                        database: db
+                    )
+                }
+                defer { sqlite3_finalize(outboxStatement) }
+
+                sqlite3_bind_text(outboxStatement, 1, (projectedMessage.id as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(outboxStatement, 2, (cokeProjection.ownerUserID as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(outboxStatement, 3, (projectedMessage.sessionId as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(outboxStatement, 4, (cokeProjection.verbatimText as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(outboxStatement, 5, (attachmentKeysJSON as NSString).utf8String, -1, nil)
+                sqlite3_bind_double(outboxStatement, 6, projectedMessage.createdAt.timeIntervalSince1970)
+                sqlite3_bind_double(outboxStatement, 7, Date().timeIntervalSince1970)
+                sqlite3_bind_int64(outboxStatement, 8, Int64(cokeProjection.policyVersion))
+                sqlite3_bind_text(
+                    outboxStatement,
+                    9,
+                    (cokeProjection.directive.storedKind as NSString).utf8String,
+                    -1,
+                    nil
+                )
+                bindOptionalText(
+                    outboxStatement,
+                    index: 10,
+                    value: cokeProjection.directive.storedTitle
+                )
+
+                let outboxStep = sqlite3_step(outboxStatement)
+                guard outboxStep == SQLITE_DONE else {
+                    throw sqliteWriteError(
+                        operation: "insert Coke projection outbox row for \(projectedMessage.id)",
+                        code: outboxStep,
+                        database: db
+                    )
+                }
+            }
+
+            // Keep the existing sync bookkeeping in the confirmed transaction.
+            // These helpers are legacy log-only writes; failure here cannot
+            // create an orphan Coke projection because message + outbox still
+            // commit or roll back together.
+            touchSession(firstMessage.sessionId)
+            for message in messages {
+                markDirty(recordType: "Message", recordId: message.id)
+            }
+            markDirty(recordType: "Session", recordId: firstMessage.sessionId)
+
+            try executeChecked("COMMIT", operation: "commit confirmed message transaction")
+            transactionStarted = false
+
+            invalidateSessionListCache()
+            pendingSyncSessionIds.insert(firstMessage.sessionId)
+            pruneOldMessages(sessionId: firstMessage.sessionId)
+            NotificationCenter.default.post(name: .sessionDidUpdate, object: firstMessage.sessionId)
+            let ids = messages.map(\.id)
+            logger.info("[Store] confirmed batch INSERT ok sid=\(firstMessage.sessionId.prefix(8)) count=\(messages.count) cokeOutbox=\(cokeProjection != nil)")
+            return ids
+        } catch {
+            if transactionStarted {
+                try? executeChecked("ROLLBACK", operation: "roll back confirmed message transaction")
+            }
+            logger.error("[Store] confirmed batch INSERT failed sid=\(firstMessage.sessionId.prefix(8)) count=\(messages.count): \(error.localizedDescription)")
+            throw error
+        }
+    }
+
     func appendMessage(_ message: RawMessage) {
         appendMessages([message])
     }
@@ -2020,6 +2544,168 @@ actor ChatStore {
         }
     }
 
+    /// Read only the pending rows captured for the supplied trusted owner.
+    /// Rows for a previous/different account remain isolated in ChatStore and
+    /// are never rebound to the currently active CokeStore coordinator.
+    func pendingCokeProjectionOutbox(
+        ownerUserID: String,
+        after cursor: ChatStoreCokeProjectionOutboxCursor? = nil,
+        limit: Int = 100
+    ) throws -> ChatStoreCokeProjectionOutboxPage {
+        guard let db else { throw ChatStoreWriteError.databaseUnavailable }
+        let normalizedOwner = ownerUserID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedOwner.isEmpty else {
+            throw ChatStoreWriteError.invalidCokeProjection("ownerUserId is empty")
+        }
+
+        let sql: String
+        if cursor == nil {
+            sql = """
+                SELECT message_id, owner_user_id, session_id, verbatim_text,
+                       attachment_storage_keys_json, message_created_at,
+                       projection_policy_version, directive_kind, directive_title,
+                       enqueued_at
+                FROM coke_projection_outbox
+                WHERE owner_user_id = ?
+                ORDER BY enqueued_at ASC, message_id ASC
+            """
+        } else {
+            sql = """
+                SELECT message_id, owner_user_id, session_id, verbatim_text,
+                       attachment_storage_keys_json, message_created_at,
+                       projection_policy_version, directive_kind, directive_title,
+                       enqueued_at
+                FROM coke_projection_outbox
+                WHERE owner_user_id = ?
+                  AND (enqueued_at > ? OR (enqueued_at = ? AND message_id > ?))
+                ORDER BY enqueued_at ASC, message_id ASC
+            """
+        }
+        var statement: OpaquePointer?
+        let prepareResult = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepareResult == SQLITE_OK else {
+            throw sqliteWriteError(
+                operation: "prepare Coke projection outbox read",
+                code: prepareResult,
+                database: db
+            )
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (normalizedOwner as NSString).utf8String, -1, nil)
+        if let cursor {
+            sqlite3_bind_double(statement, 2, cursor.enqueuedAt)
+            sqlite3_bind_double(statement, 3, cursor.enqueuedAt)
+            sqlite3_bind_text(statement, 4, (cursor.messageID as NSString).utf8String, -1, nil)
+        }
+        let effectiveLimit = max(1, min(limit, 500))
+
+        var result: [ChatStoreCokeProjectionOutboxItem] = []
+        var nextCursor: ChatStoreCokeProjectionOutboxCursor?
+        var reachedEnd = false
+        while true {
+            let stepResult = sqlite3_step(statement)
+            if stepResult == SQLITE_DONE {
+                reachedEnd = true
+                break
+            }
+            guard stepResult == SQLITE_ROW else {
+                throw sqliteWriteError(
+                    operation: "read Coke projection outbox",
+                    code: stepResult,
+                    database: db
+                )
+            }
+
+            let maybeMessageID = sqlite3_column_text(statement, 0).map { String(cString: $0) }
+            if let maybeMessageID {
+                nextCursor = ChatStoreCokeProjectionOutboxCursor(
+                    enqueuedAt: sqlite3_column_double(statement, 9),
+                    messageID: maybeMessageID
+                )
+            }
+            let storedTitle = sqlite3_column_type(statement, 8) == SQLITE_NULL
+                ? nil
+                : sqlite3_column_text(statement, 8).map { String(cString: $0) }
+            let policyVersion = Int(sqlite3_column_int64(statement, 6))
+            let storedKind = sqlite3_column_text(statement, 7).map { String(cString: $0) }
+            guard let messageID = maybeMessageID,
+                  let storedOwner = sqlite3_column_text(statement, 1).map({ String(cString: $0) }),
+                  storedOwner == normalizedOwner,
+                  let sessionID = sqlite3_column_text(statement, 2).map({ String(cString: $0) }),
+                  let verbatimText = sqlite3_column_text(statement, 3).map({ String(cString: $0) }),
+                  let attachmentJSON = sqlite3_column_text(statement, 4).map({ String(cString: $0) }),
+                  let attachmentData = attachmentJSON.data(using: .utf8),
+                  let attachmentKeys = try? JSONDecoder().decode([String].self, from: attachmentData),
+                  policyVersion == ChatStoreCokeProjectionRequest.currentPolicyVersion,
+                  let storedKind,
+                  let directive = ChatStoreCokeProjectionDirective(
+                      storedKind: storedKind,
+                      storedTitle: storedTitle
+                  ) else {
+                // Preserve the malformed row for diagnostics/manual recovery but
+                // continue decoding the batch. One poison row must not starve
+                // later durable messages for this owner.
+                logger.error(
+                    "[CokeOutbox] skipped corrupt row message=\((maybeMessageID ?? "unknown").prefix(8))"
+                )
+                continue
+            }
+
+            result.append(ChatStoreCokeProjectionOutboxItem(
+                messageID: messageID,
+                ownerUserID: storedOwner,
+                sessionID: sessionID,
+                verbatimText: verbatimText,
+                attachmentStorageKeys: attachmentKeys,
+                messageCreatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 5)),
+                directive: directive,
+                policyVersion: policyVersion
+            ))
+            if result.count >= effectiveLimit { break }
+        }
+        return ChatStoreCokeProjectionOutboxPage(
+            items: result,
+            nextCursor: nextCursor,
+            reachedEnd: reachedEnd
+        )
+    }
+
+    /// Acknowledge one row only after CokeStore has committed its idempotent
+    /// capture. Owner participates in the DELETE predicate to preserve the
+    /// tenant boundary even if a caller passes the wrong message ID.
+    @discardableResult
+    func acknowledgeCokeProjectionOutbox(
+        messageID: String,
+        ownerUserID: String
+    ) throws -> Bool {
+        guard let db else { throw ChatStoreWriteError.databaseUnavailable }
+        let sql = """
+            DELETE FROM coke_projection_outbox
+            WHERE message_id = ? AND owner_user_id = ?
+        """
+        var statement: OpaquePointer?
+        let prepareResult = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepareResult == SQLITE_OK else {
+            throw sqliteWriteError(
+                operation: "prepare Coke projection outbox acknowledgement",
+                code: prepareResult,
+                database: db
+            )
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (messageID as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(statement, 2, (ownerUserID as NSString).utf8String, -1, nil)
+        let stepResult = sqlite3_step(statement)
+        guard stepResult == SQLITE_DONE else {
+            throw sqliteWriteError(
+                operation: "acknowledge Coke projection outbox row \(messageID)",
+                code: stepResult,
+                database: db
+            )
+        }
+        return sqlite3_changes(db) > 0
+    }
+
     /// Diagnostic helper: returns (count, maxSortOrder) for a session. Used to detect
     /// silent write failures where appendMessage returns but the DB row never lands.
     func sessionWriteStats(sessionId: String) -> (count: Int, maxSortOrder: Int) {
@@ -2036,6 +2722,43 @@ actor ChatStore {
         }
         sqlite3_finalize(stmt)
         return (count, maxSo)
+    }
+
+    /// Checked read used by fail-closed VM recovery. Unlike legacy diagnostic
+    /// helpers, this throws on prepare/step failure and verifies the Session row
+    /// still exists, so an empty result cannot be mistaken for an empty chat.
+    func confirmedMessageCountForRecovery(sessionId: String) throws -> Int {
+        guard let db else { throw ChatStoreWriteError.databaseUnavailable }
+        let sql = """
+            SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?),
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?)
+        """
+        var statement: OpaquePointer?
+        let prepareResult = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepareResult == SQLITE_OK else {
+            throw sqliteWriteError(
+                operation: "prepare confirmed recovery read",
+                code: prepareResult,
+                database: db
+            )
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (sessionId as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(statement, 2, (sessionId as NSString).utf8String, -1, nil)
+        let stepResult = sqlite3_step(statement)
+        guard stepResult == SQLITE_ROW else {
+            throw sqliteWriteError(
+                operation: "read confirmed recovery snapshot",
+                code: stepResult,
+                database: db
+            )
+        }
+        guard sqlite3_column_int(statement, 0) == 1 else {
+            throw ChatStoreWriteError.rejectedMessage(
+                "recovery session no longer exists"
+            )
+        }
+        return Int(sqlite3_column_int64(statement, 1))
     }
 
     func loadMessages(sessionId: String) -> [RawMessage] {

@@ -6,7 +6,12 @@ struct SendPromptResult: AppEntity {
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "Prompt Result")
     static var defaultQuery = SendPromptResultQuery()
 
-    var id: String  // session ID
+    // Preserve the existing entity identity so older Shortcut chains that pass
+    // the whole result as a session value do not start receiving a turn UUID.
+    var id: String
+
+    @Property(title: "Turn ID")
+    var turnId: String
 
     @Property(title: "Session ID")
     var sessionId: String
@@ -33,8 +38,17 @@ struct SendPromptResult: AppEntity {
         )
     }
 
-    init(sessionId: String, modelName: String, status: String, isNewSession: Bool, prompt: String = "", responseText: String = "") {
+    init(
+        sessionId: String,
+        turnId: String = "",
+        modelName: String,
+        status: String,
+        isNewSession: Bool,
+        prompt: String = "",
+        responseText: String = ""
+    ) {
         self.id = sessionId
+        self.turnId = turnId
         self.sessionId = sessionId
         self.modelName = modelName
         self.status = status

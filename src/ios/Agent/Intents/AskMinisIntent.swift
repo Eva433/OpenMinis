@@ -6,11 +6,12 @@ private let logger = AppLogger(category: "AskMinisIntent")
 /// Siri-facing "ask Minis" entry point. Unlike `SendPromptIntent` (which runs
 /// headless with `openAppWhenRun = false` for Shortcuts automations), this
 /// intent OPENS the app and routes to the session so the user lands in the live
-/// conversation — matching the "Hey Siri, ask Minis to …" experience.
+/// Coke Home conversation — matching the "Hey Siri, ask Minis to …" experience.
 ///
 /// It reuses the exact normal send pipeline (`AIChatViewModel.send()`) and the
 /// existing `.openSessionFromIntent` navigation path — no separate agent logic.
-/// New session when `session` is nil; follow-up when a `SessionEntity` is given.
+/// The legacy Session parameter remains for Shortcut compatibility, but Coke's
+/// one-Home product always appends to the canonical Home conversation.
 struct AskMinisIntent: AppIntent {
     static var title: LocalizedStringResource = "Ask Minis"
     static var description = IntentDescription("Opens Minis, sends your prompt, and shows the conversation. Starts a new session, or continues an existing one when you pick a session.")
@@ -22,7 +23,7 @@ struct AskMinisIntent: AppIntent {
     @Parameter(title: "Prompt", requestValueDialog: "What would you like to ask Minis?")
     var prompt: String
 
-    @Parameter(title: "Session", description: "Existing session to continue. Leave empty to start a new session.")
+    @Parameter(title: "Session", description: "Legacy compatibility field. Coke always continues Home.")
     var session: SessionEntity?
 
     @MainActor
@@ -31,50 +32,44 @@ struct AskMinisIntent: AppIntent {
         // await so an intent-woken process isn't suspended before the send path
         // flips isActive. No-op unless enhancedBackgroundEffective is on.
         BackgroundKeepAliveManager.shared.setup()
-        let placeholderSid: String? = (session == nil) ? "intent-eager:\(UUID().uuidString)" : nil
-        let eagerInitialSid = session?.id ?? placeholderSid ?? ""
+        let placeholderSid = "intent-eager:\(UUID().uuidString)"
+        let eagerInitialSid = placeholderSid
         var eagerArmed = false
         if !eagerInitialSid.isEmpty {
             eagerArmed = BackgroundKeepAliveManager.shared.armEagerlyForShortcut(
                 sessionId: eagerInitialSid, caller: "AskMinisIntent").armed
         }
+        var turnAccepted = false
         defer {
-            if let placeholder = placeholderSid, eagerArmed {
-                SessionActivityTracker.shared.setInactive(placeholder,
+            if !turnAccepted, eagerArmed {
+                SessionActivityTracker.shared.setInactive(placeholderSid,
                     source: "AskMinisIntent.eager.cleanupDefer")
             }
         }
 
-        // Resolve / create the target VM through the shared cache — identical to
-        // SendPromptIntent so both paths converge on one send pipeline.
-        let vm: AIChatViewModel
-        if let session = session {
-            let (cached, _) = ViewModelCache.shared.getOrCreate(for: session.id)
-            vm = cached
-            await vm.loadSession()
-        } else {
-            vm = ViewModelCache.shared.createDraft()
-            vm.sessionSource = "siri"
-            await vm.ensureSessionReturningId()
-            if let placeholder = placeholderSid, let realSid = vm.sessionId {
-                BackgroundKeepAliveManager.shared.armEagerlyForShortcut(
-                    sessionId: realSid, caller: "AskMinisIntent.swap")
-                SessionActivityTracker.shared.setInactive(placeholder,
-                    source: "AskMinisIntent.eager.placeholderSwap")
-            }
+        // Resolve the single Home VM through the same helper used by CokeRoot.
+        // This closes the cold-launch race that previously created an invisible
+        // session while the UI mounted a different draft.
+        let resolvedHome = try await CokeHomeConversation.resolveViewModel(source: "siri")
+        let vm = resolvedHome.vm
+
+        // The shared dispatcher holds a FIFO slot for the whole turn. Multiple
+        // Siri/Shortcut requests can no longer wake on one idle edge and race
+        // through the same composer while all reporting success.
+        let turn = try await CokeHomeConversation.dispatchTurn(on: vm, text: prompt) { home in
+            home.sessionSource = "siri"
+        }
+        turnAccepted = true
+        if eagerArmed {
+            CokeHomeConversation.releaseActivityReservation(
+                placeholderSid,
+                when: turn,
+                source: "AskMinisIntent.eager.turnCompleted"
+            )
         }
 
-        // If the session is mid-run, let it settle before appending (mirrors
-        // FollowUpSessionIntent) so we don't send into an in-flight turn.
-        if vm.isProcessing {
-            for await processing in vm.$isProcessing.values where !processing { break }
-        }
-
-        vm.inputText = prompt
-        vm.send()
-
-        let sid = vm.sessionId ?? session?.id ?? ""
-        logger.info("AskMinis send sid=\(sid.prefix(8)) new=\(session == nil)")
+        let sid = vm.sessionId ?? ""
+        logger.info("AskMinis send home=\(sid.prefix(8)) created=\(resolvedHome.created)")
 
         // Route the (now-open) app to this session. Same event ContentView and
         // the cold-launch buffer already consume for notification taps / deep

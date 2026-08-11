@@ -34,9 +34,12 @@ extension AIChatViewModel {
         // guard would skip it — and without re-arming, the deferred iCloud-sync
         // reload would be stranded forever. The next isProcessing→false drain
         // (line ~198) replays it. Mirrors the post-await guard below.
-        guard !isProcessing, !isCompacting, !isTruncatingForRetry else {
+        guard !isProcessing,
+              !isCompacting,
+              !isTruncatingForRetry,
+              !isRecoveringPersistenceFailure else {
             self.pendingSyncReloadOnIdle = true
-            logger.info("[ReloadTrace] skip+rearm reason=\(reason) sid=\(sessionId.prefix(8)) isProcessing=\(self.isProcessing) isCompacting=\(self.isCompacting) isTruncatingForRetry=\(self.isTruncatingForRetry)")
+            logger.info("[ReloadTrace] skip+rearm reason=\(reason) sid=\(sessionId.prefix(8)) isProcessing=\(self.isProcessing) isCompacting=\(self.isCompacting) isTruncatingForRetry=\(self.isTruncatingForRetry) isRecoveringPersistence=\(self.isRecoveringPersistenceFailure)")
             return
         }
         // [T-ios-defer-icloud-sync-after-stop] During the post-stop grace window
@@ -82,9 +85,9 @@ extension AIChatViewModel {
         // assistant to attach the error to, so it falls back to
         // `vm.errorMessage`). Punt to the idle-drain path which will
         // pick this up after `isProcessing` returns to false.
-        if isProcessing || isCompacting {
+        if isProcessing || isCompacting || isRecoveringPersistenceFailure {
             self.pendingSyncReloadOnIdle = true
-            logger.info("[ReloadTrace] DEFER-AFTER-AWAIT reason=\(reason) sid=\(sessionId.prefix(8)) isProcessing=\(self.isProcessing) isCompacting=\(self.isCompacting) — race detected after loadMessages await, will reload on idle")
+            logger.info("[ReloadTrace] DEFER-AFTER-AWAIT reason=\(reason) sid=\(sessionId.prefix(8)) isProcessing=\(self.isProcessing) isCompacting=\(self.isCompacting) isRecoveringPersistence=\(self.isRecoveringPersistenceFailure) — race detected after loadMessages await, will reload on idle")
             return
         }
         let lastDbSortOrder = dbMessages.last?.sortOrder ?? 0
@@ -1673,7 +1676,15 @@ extension AIChatViewModel {
     /// Callers should write the returned id back to `agentHistory[i].dbMessageId`
     /// so compact logic can later resolve boundaries by id.
     @discardableResult
-    func persistAgentMessage(_ msg: AgentMessage, tokenUsage: TokenUsage? = nil, snapshots: [String: (toolName: String, snapshot: ToolSnapshot)] = [:], thoughtSignatures: [String: String] = [:], reasoningContent: String? = nil, streamInterruptCount: Int = 0) async -> String? {
+    func persistAgentMessage(
+        _ msg: AgentMessage,
+        tokenUsage: TokenUsage? = nil,
+        snapshots: [String: (toolName: String, snapshot: ToolSnapshot)] = [:],
+        thoughtSignatures: [String: String] = [:],
+        reasoningContent: String? = nil,
+        streamInterruptCount: Int = 0,
+        cokeProjection: ChatStoreCokeProjectionRequest? = nil
+    ) async -> String? {
         let sid = self.sessionId ?? "nil"
         logger.info("[Persist] enter sid=\(sid.prefix(8)) role=\(msg.role.rawValue) parts=\(msg.parts.count)")
         guard let raw = await buildRawMessage(msg, tokenUsage: tokenUsage, snapshots: snapshots, thoughtSignatures: thoughtSignatures, reasoningContent: reasoningContent, streamInterruptCount: streamInterruptCount) else {
@@ -1681,7 +1692,18 @@ extension AIChatViewModel {
             return nil
         }
         logger.info("[Persist] built raw.sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue)")
-        await ChatStore.shared.appendMessage(raw)
+        do {
+            try await ChatStore.shared.appendMessageConfirmed(
+                raw,
+                cokeProjection: cokeProjection
+            )
+        } catch {
+            // Unlike the legacy append API, a failed SQLite prepare/step/commit
+            // is observable here. Callers receive nil and therefore never treat
+            // an uncommitted row as canonical (or project it into Coke).
+            logger.error("[Persist] confirmed write failed sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue): \(error.localizedDescription)")
+            return nil
+        }
         // Post-write DB sanity check: query count + max(sort_order) for this session
         let stats = await ChatStore.shared.sessionWriteStats(sessionId: raw.sessionId)
         logger.info("[Persist] post-write sid=\(raw.sessionId.prefix(8)) dbCount=\(stats.count) dbMaxSortOrder=\(stats.maxSortOrder)")

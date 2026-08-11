@@ -41,7 +41,8 @@
 + (NSDictionary * _Nonnull)retryMessageWithSessionId:(NSString * _Nonnull)sessionId
                                            messageId:(NSString * _Nullable)messageId
                                      attachmentPaths:(NSArray<NSString *> * _Nonnull)attachmentPaths;
-+ (NSDictionary * _Nonnull)getSessionStatusWithSessionId:(NSString * _Nonnull)sessionId;
++ (NSDictionary * _Nonnull)getSessionStatusWithSessionId:(NSString * _Nonnull)sessionId
+                                                   turnId:(NSString * _Nullable)turnId;
 + (NSDictionary * _Nonnull)openSessionWithSessionId:(NSString * _Nonnull)sessionId;
 @end
 #endif
@@ -80,7 +81,7 @@ static NSString *const HELP_TEXT =
      "  --model <entry_id>       Override model (default: follows Agent Loop default)\n"
      "  --source <tag>           Session source tag written to DB (default: \"cli\")\n"
      "  NOTE: Returns immediately with status \"Running\" once dispatched.\n"
-     "        Poll with 'status --id <session_id>' to check for completion.\n"
+     "        Poll with 'status --id <session_id> --turn <turn_id>' for exact completion.\n"
      "\n"
      "RETRY OPTIONS:\n"
      "  --session <id>           Session to retry in (required)\n"
@@ -91,6 +92,7 @@ static NSString *const HELP_TEXT =
      "\n"
      "STATUS OPTIONS:\n"
      "  --id <session_id>        Session ID to query (required)\n"
+     "  --turn <turn_id>         Exact turn ID returned by send (optional)\n"
      "\n"
      "GLOBAL OPTIONS:\n"
      "  --help, -h               Show this help message\n"
@@ -105,7 +107,7 @@ static NSString *const HELP_TEXT =
      "  minis-sessions-cli send \"继续\" --session <session_id>\n"
      "  minis-sessions-cli send \"这张图是什么?\" --attach /tmp/photo.png\n"
      "  minis-sessions-cli retry --session <session_id>\n"
-     "  minis-sessions-cli status --id <session_id>\n"
+     "  minis-sessions-cli status --id <session_id> --turn <turn_id>\n"
      "  minis-sessions-cli open <session_id>\n";
 
 // ── Parse helpers ──
@@ -151,6 +153,23 @@ static int parse_limit(int argc, char **argv) {
 
 // ── Multi-value & positional helpers (used by send/retry) ──
 
+/// Native-offload argv is normally host-translated, but raw guest paths can
+/// still arrive from shell expansion/older runtimes. Normalize those through
+/// fakefs before Swift attempts to read them; leave existing host paths alone.
+static NSString *normalize_attachment_path(NSString *path) {
+    if (path.length == 0) return path;
+    BOOL knownGuestPath = [path hasPrefix:@"/var/minis/"]
+        || [path hasPrefix:@"/home/"]
+        || [path hasPrefix:@"/root/"]
+        || [path hasPrefix:@"/tmp/"];
+    BOOL existingHostPath = [[NSFileManager defaultManager] fileExistsAtPath:path];
+    if (knownGuestPath || ([path hasPrefix:@"/"] && !existingHostPath)) {
+        NSString *mapped = noff_resolve_host_path(path);
+        if (mapped.length > 0) return mapped;
+    }
+    return path;
+}
+
 /// Collect every occurrence of `--<name> <value>` (repeated flag style).
 /// Returns an empty array when no occurrence is found.
 static NSArray<NSString *> *parse_attachments(int argc, char **argv) {
@@ -158,7 +177,7 @@ static NSArray<NSString *> *parse_attachments(int argc, char **argv) {
     for (int i = 1; i < argc - 1; i++) {
         if (strcmp(argv[i], "--attach") == 0) {
             NSString *v = [NSString stringWithUTF8String:argv[i + 1]];
-            if (v.length > 0) [out addObject:v];
+            if (v.length > 0) [out addObject:normalize_attachment_path(v)];
             i++; // consume value
         }
     }
@@ -169,6 +188,37 @@ static NSArray<NSString *> *parse_attachments(int argc, char **argv) {
 static NSString *first_positional(int argc, char **argv) {
     NSArray<NSString *> *positional = noff_positional_args(argc, argv);
     return positional.firstObject;
+}
+
+/// Bridge commands return their own `{ok:false,error,message}` contract.
+/// Promote that failure to the CLI's canonical outer envelope and a non-zero
+/// exit code instead of nesting it under an outer `{ok:true,data:...}`.
+static int emit_bridge_result(NSString *action, NSDictionary *data,
+                              int stdout_fd, BOOL compact, BOOL quiet) {
+    NSNumber *ok = data[@"ok"];
+    if (ok && ![ok boolValue]) {
+        id rawCode = data[@"error"];
+        id rawMessage = data[@"message"];
+        NSString *code = [rawCode isKindOfClass:[NSString class]]
+            ? rawCode : NOFF_ERR_INTERNAL_ERROR;
+        NSString *message = [rawMessage isKindOfClass:[NSString class]]
+            ? rawMessage : code;
+        noff_emit_json(
+            stdout_fd,
+            noff_json_error(TOOL_NAME, action, code, message),
+            compact,
+            quiet
+        );
+        return NOFF_EXIT_ERROR;
+    }
+
+    noff_emit_json(
+        stdout_fd,
+        noff_json_envelope(TOOL_NAME, action, data),
+        compact,
+        quiet
+    );
+    return NOFF_EXIT_SUCCESS;
 }
 
 // ── Subcommand: send ──
@@ -198,9 +248,7 @@ static int cmd_send(int argc, char **argv, int stdout_fd, int stderr_fd,
                                                             modelEntryId:modelEntryId
                                                                   source:sourceTag];
 
-    NSDictionary *result = noff_json_envelope(TOOL_NAME, @"send", data);
-    noff_emit_json(stdout_fd, result, compact, quiet);
-    return NOFF_EXIT_SUCCESS;
+    return emit_bridge_result(@"send", data, stdout_fd, compact, quiet);
 }
 
 // ── Subcommand: retry ──
@@ -225,9 +273,7 @@ static int cmd_retry(int argc, char **argv, int stdout_fd, int stderr_fd,
                                                                 messageId:messageId
                                                           attachmentPaths:attachments];
 
-    NSDictionary *result = noff_json_envelope(TOOL_NAME, @"retry", data);
-    noff_emit_json(stdout_fd, result, compact, quiet);
-    return NOFF_EXIT_SUCCESS;
+    return emit_bridge_result(@"retry", data, stdout_fd, compact, quiet);
 }
 
 // ── Subcommand: status ──
@@ -244,10 +290,10 @@ static int cmd_status(int argc, char **argv, int stdout_fd, int stderr_fd,
         return NOFF_EXIT_INVALID_ARGS;
     }
 
-    NSDictionary *data = [SessionsOffloadBridge getSessionStatusWithSessionId:sessionId];
-    NSDictionary *result = noff_json_envelope(TOOL_NAME, @"status", data);
-    noff_emit_json(stdout_fd, result, compact, quiet);
-    return NOFF_EXIT_SUCCESS;
+    NSString *turnId = noff_find_arg(argc, argv, "--turn");
+    NSDictionary *data = [SessionsOffloadBridge getSessionStatusWithSessionId:sessionId
+                                                                        turnId:turnId];
+    return emit_bridge_result(@"status", data, stdout_fd, compact, quiet);
 }
 
 // ── Subcommand: open ──
@@ -272,14 +318,7 @@ static int cmd_open(int argc, char **argv, int stdout_fd, int stderr_fd,
     }
 
     NSDictionary *data = [SessionsOffloadBridge openSessionWithSessionId:sessionId];
-    NSDictionary *result = noff_json_envelope(TOOL_NAME, @"open", data);
-    noff_emit_json(stdout_fd, result, compact, quiet);
-
-    // Surface session_not_found as a non-zero exit so shell pipelines can
-    // detect the failure without parsing JSON.
-    NSNumber *ok = data[@"ok"];
-    if (ok && ![ok boolValue]) return NOFF_EXIT_INVALID_ARGS;
-    return NOFF_EXIT_SUCCESS;
+    return emit_bridge_result(@"open", data, stdout_fd, compact, quiet);
 }
 
 // ── Subcommand: list ──
